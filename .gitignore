@@ -1,0 +1,17 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+users.json
+.ruff_cache/
+.env.*
+!.env.example
+*.bak
+
+# Campaign data: drafts, uploaded sources and images (back up separately)
+campaigns/

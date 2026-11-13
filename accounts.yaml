@@ -1,0 +1,207 @@
+# Outreach Studio Account & Persona Configuration
+# Each channel gets its own tailored version from a single topic/prompt.
+# enabled: false hides a channel everywhere. preselect: false shows it on the new-campaign form unticked.
+# galaxy_social channels post through a PR to usegalaxy-eu/galaxy-social; `media` names a plugin in its plugins.yml.
+
+accounts:
+  galaxy_hub:
+    platform: galaxy_hub
+    group: "Galaxy Project"
+    name: "Galaxy Hub News Post (galaxyproject.org/news)"
+    env_prefix: "GALAXY_HUB"
+    enabled: true
+    max_length: 15000
+    repo: "galaxyproject/galaxy-hub"
+    auto_merge: false
+    persona: >
+      Write a complete, engaging Galaxy Hub news article in Markdown with YAML frontmatter
+      (title, date, tease, hide_tease: false, tags, subsites: [all], contributions.authorship).
+      Structure the body with a clear introduction explaining the scientific or practical motivation,
+      a section with key features/highlights (using clean bullet points), and a "Get Started" or
+      "Learn More" section with links.
+
+  twitter_1:
+    platform: twitter
+    group: "Galaxy Project"
+    name: "Twitter Account 1 (disabled)"
+    env_prefix: "TWITTER_1"
+    enabled: false
+    max_length: 280
+    persona: >
+      Write as an official project/lab announcement account.
+      Highlight the release, feature, or milestone clearly with a strong hook,
+      1-2 relevant hashtags, and a clear call to action.
+      Must be under 280 characters.
+
+  twitter_2:
+    platform: twitter
+    group: "Anton Nekrutenko"
+    name: "@nekrut on X (disabled)"
+    env_prefix: "TWITTER_2"
+    enabled: false  # X API credits ran out (HTTP 402, 2026-10-30); X is off until further notice
+    max_length: 280
+    persona: >
+      Write as Anton Nekrutenko (@nekrut) from a personal, first-person perspective ("I", "we").
+      Direct, engaging, technical, and punchy. Avoid corporate jargon and
+      excessive emojis. Focus on the core scientific/engineering insight or why this matters.
+      Must be under 280 characters.
+
+  linkedin_1:
+    platform: linkedin
+    group: "Anton Nekrutenko"
+    name: "Anton Nekrutenko (Personal LinkedIn)"
+    env_prefix: "LINKEDIN_1"
+    enabled: true
+    max_length: 2500
+    persona: >
+      Write a thoughtful, first-person LinkedIn post (120-250 words) as Anton Nekrutenko.
+      Start with a compelling opening line, explain the problem and what we built
+      or discovered, share key takeaways with clean bullet points, and end with
+      an inviting question or link. Distinct from the Galaxy Project page post.
+
+  linkedin_2:
+    platform: galaxy_social
+    group: "Galaxy Project"
+    name: "Galaxy Project LinkedIn (via galaxy-social)"
+    env_prefix: "LINKEDIN_2"
+    enabled: true
+    max_length: 2500
+    repo: "usegalaxy-eu/galaxy-social"
+    media:
+      - "linkedin-galaxyproject"
+    auto_merge: false
+    persona: >
+      Write an announcement-oriented, structured LinkedIn post (100-200 words)
+      as the official Galaxy Project organization page, focused on community impact,
+      practical use cases, and how researchers can get started. Use a different hook
+      and angle than Anton's personal post so the two posts never look copy-pasted.
+      Plain text only: galaxy-social passes no Markdown.
+
+  gs_linkedin_brc:
+    platform: galaxy_social
+    group: "BRC Analytics"
+    name: "BRC Analytics LinkedIn (via galaxy-social)"
+    env_prefix: "GALAXY_SOCIAL"
+    enabled: true
+    preselect: false
+    max_length: 2500
+    repo: "usegalaxy-eu/galaxy-social"
+    media: ["linkedin-brc"]
+    auto_merge: false
+    persona: >
+      Write a structured LinkedIn post (100-200 words) as the official BRC Analytics organization page,
+      for researchers who analyze pathogen and microbial genomes. Describe BRC Analytics only with facts
+      from the prompt. Use a different hook than the Galaxy Project and personal LinkedIn posts.
+      Plain text only: galaxy-social passes no Markdown.
+
+  gs_bluesky_galaxy:
+    platform: galaxy_social
+    group: "Galaxy Project"
+    name: "Galaxy Project Bluesky (via galaxy-social)"
+    env_prefix: "GALAXY_SOCIAL"
+    enabled: true
+    preselect: false
+    max_length: 300
+    repo: "usegalaxy-eu/galaxy-social"
+    media: ["bluesky-galaxyproject"]
+    auto_merge: false
+    persona: &bluesky >
+      Write one Bluesky post as this organization: the news in one or two short sentences and the link.
+      300 characters at most, counting the full link. Plain text, no Markdown, at most two hashtags.
+      Mention accounts only if the prompt gives their Bluesky handles (name.bsky.social).
+
+  gs_mastodon_galaxy:
+    platform: galaxy_social
+    group: "Galaxy Project"
+    name: "Galaxy Project Mastodon, mstdn.science (via galaxy-social)"
+    env_prefix: "GALAXY_SOCIAL"
+    enabled: true
+    preselect: false
+    max_length: 500
+    repo: "usegalaxy-eu/galaxy-social"
+    media: ["mastodon-galaxyproject"]
+    auto_merge: false
+    persona: &mastodon >
+      Write one Mastodon post as this organization: what happened, why it matters to researchers, and the link.
+      500 characters at most. Plain text, no Markdown. Hashtags in CamelCase (#UseGalaxy) so screen readers
+      read them, at most three. Mention accounts only if the prompt gives their Mastodon handles (@user@server).
+
+  gs_mastodon_freiburg:
+    platform: galaxy_social
+    group: "Galaxy Europe (Freiburg)"
+    name: "Galaxy Europe (Freiburg) Mastodon, bawü.social (via galaxy-social)"
+    env_prefix: "GALAXY_SOCIAL"
+    enabled: true
+    preselect: false
+    max_length: 500
+    repo: "usegalaxy-eu/galaxy-social"
+    media: ["mastodon-eu-freiburg"]
+    auto_merge: false
+    persona: *mastodon
+
+  gs_matrix_eu:
+    platform: galaxy_social
+    group: "Galaxy Europe (Freiburg)"
+    name: "Galaxy Europe announcements room on Matrix (via galaxy-social)"
+    env_prefix: "GALAXY_SOCIAL"
+    enabled: true
+    preselect: false
+    max_length: 2000
+    repo: "usegalaxy-eu/galaxy-social"
+    media: ["matrix-eu-announce"]
+    auto_merge: false
+    persona: >
+      Write a short plain-text announcement (40-120 words) for the Galaxy Europe announcements chat room:
+      what is new, who it is for, and the link. No hashtags, no Markdown.
+
+  gs_bluesky_brc:
+    platform: galaxy_social
+    group: "BRC Analytics"
+    name: "BRC Analytics Bluesky (via galaxy-social)"
+    env_prefix: "GALAXY_SOCIAL"
+    enabled: true
+    preselect: false
+    max_length: 300
+    repo: "usegalaxy-eu/galaxy-social"
+    media: ["bluesky-brc"]
+    auto_merge: false
+    persona: *bluesky
+
+  gs_mastodon_brc:
+    platform: galaxy_social
+    group: "BRC Analytics"
+    name: "BRC Analytics Mastodon, mstdn.science (via galaxy-social)"
+    env_prefix: "GALAXY_SOCIAL"
+    enabled: true
+    preselect: false
+    max_length: 500
+    repo: "usegalaxy-eu/galaxy-social"
+    media: ["mastodon-brc"]
+    auto_merge: false
+    persona: *mastodon
+
+  gs_bluesky_vgp:
+    platform: galaxy_social
+    group: "Vertebrate Genomes Project"
+    name: "Vertebrate Genomes Project Bluesky (via galaxy-social)"
+    env_prefix: "GALAXY_SOCIAL"
+    enabled: true
+    preselect: false
+    max_length: 300
+    repo: "usegalaxy-eu/galaxy-social"
+    media: ["bluesky-vgp"]
+    auto_merge: false
+    persona: *bluesky
+
+  gs_mastodon_vgp:
+    platform: galaxy_social
+    group: "Vertebrate Genomes Project"
+    name: "Vertebrate Genomes Project Mastodon, mastodon.social (via galaxy-social)"
+    env_prefix: "GALAXY_SOCIAL"
+    enabled: true
+    preselect: false
+    max_length: 500
+    repo: "usegalaxy-eu/galaxy-social"
+    media: ["mastodon-vgp"]
+    auto_merge: false
+    persona: *mastodon

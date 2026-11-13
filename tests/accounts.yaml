@@ -1,0 +1,71 @@
+# Test fixture: a frozen copy of accounts.yaml, so tests don't change when the real channel list does.
+# Outreach Studio Account & Persona Configuration
+# Each channel gets its own tailored version from a single topic/prompt.
+
+accounts:
+  galaxy_hub:
+    platform: galaxy_hub
+    name: "Galaxy Hub News Post (galaxyproject.org/news)"
+    env_prefix: "GALAXY_HUB"
+    enabled: true
+    max_length: 15000
+    repo: "galaxyproject/galaxy-hub"
+    auto_merge: false
+    persona: >
+      Write a complete, engaging Galaxy Hub news article in Markdown with YAML frontmatter
+      (title, date, tease, hide_tease: false, tags, subsites: [all], contributions.authorship).
+      Structure the body with a clear introduction explaining the scientific or practical motivation,
+      a section with key features/highlights (using clean bullet points), and a "Get Started" or
+      "Learn More" section with links.
+
+  twitter_1:
+    platform: twitter
+    name: "Twitter Account 1 (Disabled for now)"
+    env_prefix: "TWITTER_1"
+    enabled: false
+    max_length: 280
+    persona: >
+      Write as an official project/lab announcement account.
+      Highlight the release, feature, or milestone clearly with a strong hook,
+      1-2 relevant hashtags, and a clear call to action.
+      Must be under 280 characters.
+
+  twitter_2:
+    platform: twitter
+    name: "@nekrut (Anton Nekrutenko — Personal / Lead)"
+    env_prefix: "TWITTER_2"
+    enabled: true
+    max_length: 280
+    persona: >
+      Write as Anton Nekrutenko (@nekrut) from a personal, first-person perspective ("I", "we").
+      Direct, engaging, technical, and punchy. Avoid corporate jargon and
+      excessive emojis. Focus on the core scientific/engineering insight or why this matters.
+      Must be under 280 characters.
+
+  linkedin_1:
+    platform: linkedin
+    name: "Anton Nekrutenko (Personal LinkedIn)"
+    env_prefix: "LINKEDIN_1"
+    enabled: true
+    max_length: 2500
+    persona: >
+      Write a thoughtful, first-person LinkedIn post (120-250 words) as Anton Nekrutenko.
+      Start with a compelling opening line, explain the problem and what we built
+      or discovered, share key takeaways with clean bullet points, and end with
+      an inviting question or link. Distinct from the Galaxy Project page post.
+
+  linkedin_2:
+    platform: galaxy_social
+    name: "Galaxy Project LinkedIn (via usegalaxy-eu/galaxy-social)"
+    env_prefix: "LINKEDIN_2"
+    enabled: true
+    max_length: 2500
+    repo: "usegalaxy-eu/galaxy-social"
+    media:
+      - "linkedin-galaxyproject"
+    auto_merge: false
+    persona: >
+      Write an announcement-oriented, structured LinkedIn post (100-200 words)
+      as the official Galaxy Project organization page, focused on community impact,
+      practical use cases, and how researchers can get started. Use a different hook
+      and angle than Anton's personal post so the two posts never look copy-pasted.
