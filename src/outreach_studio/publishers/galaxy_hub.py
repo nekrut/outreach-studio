@@ -211,7 +211,7 @@ def parse_or_format_hub_markdown(
     if isinstance(raw_tags, str):
         raw_tags = [x.strip() for x in raw_tags.split(",") if x.strip()]
     meta["tags"] = filter_valid_hub_tags([str(t) for t in raw_tags])
-    meta["subsites"] = meta.get("subsites") or ["all"]
+    meta["subsites"] = meta.get("subsites") or ["global"]
     if authors:
         contributions = meta.get("contributions") if isinstance(meta.get("contributions"), dict) else {}
         meta["contributions"] = {**contributions, "authorship": list(authors)}

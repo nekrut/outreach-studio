@@ -176,7 +176,7 @@ def _channel_specs(
             extra = (
                 f"\n  Format as a complete Galaxy Hub `index.md` starting with YAML frontmatter (`---`) "
                 f"containing `title`, `date: '{today}'`, `tease` (max 160 chars), `hide_tease: false`, "
-                f"`tags` (1-4 relevant Galaxy Hub tags), `subsites: [all]`, and "
+                f"`tags` (1-4 relevant Galaxy Hub tags), `subsites: [global]`, and "
                 f"`contributions: {{authorship: [{', '.join(authors or ['nekrut'])}]}}`, followed by the Markdown article."
             )
             if video and video.active():

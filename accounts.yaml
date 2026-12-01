@@ -15,7 +15,7 @@ accounts:
     auto_merge: false
     persona: >
       Write a complete, engaging Galaxy Hub news article in Markdown with YAML frontmatter
-      (title, date, tease, hide_tease: false, tags, subsites: [all], contributions.authorship).
+      (title, date, tease, hide_tease: false, tags, subsites: [global], contributions.authorship).
       Structure the body with a clear introduction explaining the scientific or practical motivation,
       a section with key features/highlights (using clean bullet points), and a "Get Started" or
       "Learn More" section with links.
