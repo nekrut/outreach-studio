@@ -210,7 +210,7 @@ def test_alt_text_needs_claude_cli(monkeypatch) -> None:
     monkeypatch.setattr(generator.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(generator, "_call_agy", lambda *a, **k: pytest.fail("agy cannot see images"))
     monkeypatch.setattr(generator, "_call_claude_cli", lambda s, u, model, image: seen.update(model=model, image=image) or "A chart")
-    monkeypatch.setenv("OUTREACH_LLM_MODEL", "gemini-4-argon-high")
+    monkeypatch.setenv("OUTREACH_LLM_MODEL", "gemini-4-hydrogen-high")
     assert generator.draft_alt_text(png_bytes(), "image/png", "ctx") == "A chart"
     assert seen["model"] is None and seen["image"][1] == "image/png"
 

@@ -272,7 +272,7 @@ def test_agy_runs_the_gemini_pipeline_sandboxed_on_a_copy_of_the_writing_skills(
     assert settings["permissions"]["allow"] == [f"command({sys.executable} tools/lint_drafts.py)"]
     assert settings["modelProvider"] == "gemini"
     assert cmd[cmd.index("--output-format") + 1] == "stream-json"
-    assert cmd[cmd.index("--model") + 1] == "gemini-4-argon-high" and cmd[cmd.index("--effort") + 1] == "high"
+    assert cmd[cmd.index("--model") + 1] == "gemini-4-hydrogen-high" and cmd[cmd.index("--effort") + 1] == "high"
     assert seen["task"].index("SYSTEM RULES") < seen["task"].index("USER REQUEST")
     agents = {f for f in seen["files"] if f.startswith(".agents/agents/")}
     assert agents == {f".agents/agents/{n}.md" for n in ("outreach-editor", "writer", "critic", "style-editor")}
@@ -310,9 +310,9 @@ def test_agy_writes_on_the_gemini_subscription_when_signed_in(agy_env, monkeypat
     assert "--settings" not in seen["cmd"]  # no modelProvider: agy uses the Google sign-in
     assert json.loads(saved.read_text()) == {"model": "kept"}
     monkeypatch.setenv("OUTREACH_LLM_PROVIDER", "agy")
-    assert generator.text_model_label() == "Gemini 4 Argon (high effort, via agy, Gemini subscription)"
+    assert generator.text_model_label() == "Gemini 4 Hydrogen (high effort, via agy, Gemini subscription)"
     monkeypatch.setenv("OUTREACH_AGY_AUTH", "api-key")
-    assert generator.text_model_label() == "Gemini 4 Argon (high effort, via agy, Gemini API key)"
+    assert generator.text_model_label() == "Gemini 4 Hydrogen (high effort, via agy, Gemini API key)"
     # a keyring sign-in leaves no file: the setting says so
     (home / generator.AGY_TOKEN_FILE).unlink()
     assert generator.agy_auth() == "api-key"
@@ -447,7 +447,7 @@ def test_agy_provider_dispatch_and_label(monkeypatch) -> None:
     monkeypatch.setenv("OUTREACH_LLM_EFFORT", "max")
     monkeypatch.setattr(generator, "_call_agy", lambda s, u, model, effort, sources=None: f"{model}|{effort}")
     assert generator._complete("s", "u") == "None|max"
-    assert generator.text_model_label() == "Gemini 4 Argon (max effort, via agy, not signed in)"
+    assert generator.text_model_label() == "Gemini 4 Hydrogen (max effort, via agy, not signed in)"
     monkeypatch.setenv("OUTREACH_LLM_MODEL", "gemini-3.8-flash-high")
     monkeypatch.setenv("GEMINI_API_KEY", "gk")
     assert generator.text_model_label() == "gemini-3.8-flash-high (max effort, via agy, Gemini API key)"

@@ -27,7 +27,7 @@ from outreach_studio.publishers.twitter import x_weighted_length
 
 DEFAULT_CLI_MODEL = "opus"
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
-DEFAULT_AGY_MODEL = "gemini-4-argon-high"
+DEFAULT_AGY_MODEL = "gemini-4-hydrogen-high"
 DEFAULT_AGY_EFFORT = "high"
 AGY_TIMEOUT_SECONDS = 3600  # the agy pipeline runs four Gemini agents in a row at high effort
 # Sources add time: the writer and the critic each read them in full, 46 KB per call, then work in that context.
@@ -589,7 +589,8 @@ def text_model_label() -> str:
     if provider == "agy":
         model = model or DEFAULT_AGY_MODEL
         effort = os.getenv("OUTREACH_LLM_EFFORT") or DEFAULT_AGY_EFFORT
-        name = "Gemini 4 Argon" if model.startswith("gemini-4-argon") else model
+        m = re.match(r"^gemini-4-(hydrogen|argon|carbon)\b", model)
+        name = f"Gemini 4 {m.group(1).capitalize()}" if m else model
         billing = {"subscription": "Gemini subscription", "api-key": "Gemini API key"}.get(agy_auth(), "not signed in")
         return f"{name} ({effort} effort, via agy, {billing})"
     if provider == "claude-cli":

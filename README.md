@@ -156,7 +156,7 @@ Every edit, chat turn, upload and approval is recorded with the user's handle in
 
 `OUTREACH_LLM_PROVIDER` picks the model. The default (`auto`) is the local `claude` CLI on this machine's Claude login; the API providers need their key in `.env`. garage-max runs `agy`.
 
-**Gemini through agy** (`OUTREACH_LLM_PROVIDER=agy`): Gemini 4 Argon at high effort runs the whole job as four agents, defined in `src/outreach_studio/agy_agents/`. An editor agent has
+**Gemini through agy** (`OUTREACH_LLM_PROVIDER=agy`): Gemini 4 Hydrogen at high effort runs the whole job as four agents, defined in `src/outreach_studio/agy_agents/`. An editor agent has
 
 1. a **writer** draft every channel (`work/draft.json`),
 2. a **critic** review the draft against the prompt, the sources and your writing skill (`work/critique.md`),
