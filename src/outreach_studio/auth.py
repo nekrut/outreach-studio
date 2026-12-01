@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -13,6 +14,7 @@ from pathlib import Path
 import httpx
 
 USERS_FILE = Path(__file__).resolve().parents[2] / "users.json"
+SESSIONS_FILE = Path(__file__).resolve().parents[2] / "sessions.db"
 SESSION_TTL_SECONDS = 12 * 3600
 OAUTH_STATE_TTL_SECONDS = 10 * 60
 MAX_OAUTH_STATES = 1000
@@ -27,6 +29,10 @@ _LOGIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$")
 
 def users_file() -> Path:
     return Path(os.getenv("OUTREACH_USERS_FILE") or USERS_FILE)
+
+
+def sessions_file() -> Path:
+    return Path(os.getenv("OUTREACH_SESSIONS_FILE") or SESSIONS_FILE)
 
 
 def normalize_login(login: str) -> str:
@@ -100,10 +106,13 @@ def add_user(login: str, role: str = "editor", path: Path | None = None) -> None
 
 
 def remove_user(login: str, path: Path | None = None) -> bool:
+    handle = (login or "").strip().lstrip("@").lower()
     users = load_users(path)
-    if users.pop((login or "").strip().lstrip("@").lower(), None) is None:
+    if users.pop(handle, None) is None:
         return False
     save_users(users, path)
+    if path is None and sessions_file().exists():
+        SessionStore().delete_user(handle)
     return True
 
 
@@ -115,14 +124,76 @@ class Session:
     expires: float
 
 
-class SessionStore:
-    """In-memory sessions and OAuth states; everyone signs in again after a server restart."""
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user TEXT NOT NULL,
+    csrf TEXT NOT NULL,
+    expires REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (lower(user));
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    expires REAL NOT NULL,
+    created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states (expires);
+"""
 
-    def __init__(self, ttl: float = SESSION_TTL_SECONDS) -> None:
+
+class SessionStore:
+    """SQLite-backed sessions and OAuth states; survives server restarts with 0600 file permissions."""
+
+    def __init__(
+        self,
+        ttl: float = SESSION_TTL_SECONDS,
+        path: Path | str | None = None,
+        state_ttl: float = OAUTH_STATE_TTL_SECONDS,
+    ) -> None:
         self._ttl = ttl
-        self._sessions: dict[str, Session] = {}
-        self._states: dict[str, float] = {}
+        self._state_ttl = state_ttl
+        self._path = Path(path) if path is not None else sessions_file()
         self._lock = threading.Lock()
+        self._init_db()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _ensure_file_mode(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        self._path.chmod(0o600)
+
+    def _connect(self) -> sqlite3.Connection:
+        self._ensure_file_mode()
+        conn = sqlite3.connect(self._path, timeout=10.0)
+        conn.execute("PRAGMA journal_mode=TRUNCATE")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.executescript(_SCHEMA_SQL)
+            finally:
+                conn.close()
+            self._path.chmod(0o600)
+
+    def prune_expired(self, now: float | None = None) -> int:
+        ts = time.time() if now is None else now
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    cur = conn.execute("DELETE FROM sessions WHERE expires < ?", (ts,))
+                    conn.execute("DELETE FROM oauth_states WHERE expires < ?", (ts,))
+                    return cur.rowcount
+            finally:
+                conn.close()
 
     def create(self, user: str) -> Session:
         now = time.time()
@@ -133,40 +204,101 @@ class SessionStore:
             expires=now + self._ttl,
         )
         with self._lock:
-            self._sessions = {t: s for t, s in self._sessions.items() if s.expires >= now}
-            self._sessions[session.token] = session
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute("DELETE FROM sessions WHERE expires < ?", (now,))
+                    conn.execute(
+                        "INSERT INTO sessions (token, user, csrf, expires) VALUES (?, ?, ?, ?)",
+                        (session.token, session.user, session.csrf, session.expires),
+                    )
+            finally:
+                conn.close()
         return session
 
     def get(self, token: str | None) -> Session | None:
         if not token:
             return None
+        now = time.time()
         with self._lock:
-            session = self._sessions.get(token)
-            if session and session.expires < time.time():
-                del self._sessions[token]
-                return None
-            return session
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT token, user, csrf, expires FROM sessions WHERE token = ?",
+                    (token,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if row[3] < now:
+                    with conn:
+                        conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+                    return None
+                return Session(token=row[0], user=row[1], csrf=row[2], expires=row[3])
+            finally:
+                conn.close()
 
     def delete(self, token: str | None) -> None:
+        if not token:
+            return
         with self._lock:
-            self._sessions.pop(token or "", None)
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            finally:
+                conn.close()
+
+    def delete_user(self, user: str) -> int:
+        handle = (user or "").strip().lstrip("@").lower()
+        if not handle:
+            return 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    cur = conn.execute("DELETE FROM sessions WHERE lower(user) = ?", (handle,))
+                    return cur.rowcount
+            finally:
+                conn.close()
 
     def create_oauth_state(self) -> str:
         now = time.time()
         state = secrets.token_urlsafe(32)
         with self._lock:
-            self._states = {s: exp for s, exp in self._states.items() if exp >= now}
-            while len(self._states) >= MAX_OAUTH_STATES:
-                self._states.pop(next(iter(self._states)))
-            self._states[state] = now + OAUTH_STATE_TTL_SECONDS
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute("DELETE FROM oauth_states WHERE expires < ?", (now,))
+                    count = conn.execute("SELECT COUNT(*) FROM oauth_states").fetchone()[0]
+                    if count >= MAX_OAUTH_STATES:
+                        overflow = count - MAX_OAUTH_STATES + 1
+                        conn.execute(
+                            "DELETE FROM oauth_states WHERE state IN ("
+                            "SELECT state FROM oauth_states ORDER BY created ASC, rowid ASC LIMIT ?"
+                            ")",
+                            (overflow,),
+                        )
+                    conn.execute(
+                        "INSERT INTO oauth_states (state, expires, created) VALUES (?, ?, ?)",
+                        (state, now + self._state_ttl, now),
+                    )
+            finally:
+                conn.close()
         return state
 
     def consume_oauth_state(self, state: str | None) -> bool:
         if not state:
             return False
+        now = time.time()
         with self._lock:
-            expires = self._states.pop(state, None)
-        return expires is not None and expires >= time.time()
+            conn = self._connect()
+            try:
+                with conn:
+                    row = conn.execute("SELECT expires FROM oauth_states WHERE state = ?", (state,)).fetchone()
+                    conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+                return row is not None and row[0] >= now
+            finally:
+                conn.close()
 
 
 def oauth_settings() -> tuple[str, str, str]:

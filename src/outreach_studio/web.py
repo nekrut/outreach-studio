@@ -28,6 +28,8 @@ from outreach_studio.campaign import (
     IMAGE_TYPES,
     MAX_CAMPAIGN_IMAGES,
     MAX_IMAGE_BYTES,
+    MAX_SUBTITLE_BYTES,
+    MAX_VIDEO_CLIP_BYTES,
     MEDIA_NAME_RE,
     SLUG_RE,
     Campaign,
@@ -36,8 +38,10 @@ from outreach_studio.campaign import (
     MediaItem,
     add_image,
     add_source,
+    add_video_asset,
     apply_chat_reply,
     approval_problems,
+    attach_video_thumbnail_to_socials,
     clear_stale_busy,
     draft_alt_texts,
     fill_campaign,
@@ -51,12 +55,17 @@ from outreach_studio.campaign import (
     publish_campaign,
     remove_image,
     remove_source,
+    remove_video_asset,
     run_chat,
     set_channel_image,
     sniff_image_type,
+    sniff_video_clip_type,
     source_key,
     sources_dir,
     sync_hub_images,
+    sync_hub_video,
+    video_asset_problem,
+    video_dir,
 )
 from outreach_studio.config import AccountConfig, StudioConfig
 from outreach_studio.generator import progress_to, reads_scanned_pdfs, text_model_label
@@ -66,6 +75,20 @@ from outreach_studio.publishers.galaxy_hub import (
     hub_author_problems,
     hub_authors,
     split_hub_frontmatter,
+    youtube_nocookie_embed_url,
+    youtube_video_id,
+)
+from outreach_studio.publishers.galaxy_notification import (
+    DEFAULT_EXPIRATION_HOURS,
+    DEFAULT_VARIANT,
+    MESSAGE_MAX_LENGTH,
+    SUBJECT_MAX_LENGTH,
+    VARIANTS,
+    export_broadcast_curl,
+    export_broadcast_json,
+    galaxy_admin_settings,
+    has_galaxy_admin_credentials,
+    parse_or_format_galaxy_notification,
 )
 from outreach_studio.publishers.twitter import X_URL_RE
 from outreach_studio.sources import (
@@ -81,8 +104,14 @@ from outreach_studio.sources import (
 
 COOKIE_NAME = "outreach_session"
 STATE_COOKIE = "outreach_oauth_state"
-# Forms carry uploads: every source file and image a campaign may hold
-MAX_BODY_BYTES = MAX_SOURCE_FILES * MAX_SOURCE_BYTES + MAX_CAMPAIGN_IMAGES * MAX_IMAGE_BYTES + 1024 * 1024
+# Forms carry uploads: every source file, image, and optional short video clip/subtitle a campaign may hold
+MAX_BODY_BYTES = (
+    MAX_SOURCE_FILES * MAX_SOURCE_BYTES
+    + MAX_CAMPAIGN_IMAGES * MAX_IMAGE_BYTES
+    + MAX_VIDEO_CLIP_BYTES
+    + MAX_SUBTITLE_BYTES
+    + 1024 * 1024
+)
 SOURCE_PREVIEW_CHARS = 20_000
 REFRESH_SECONDS = 4
 TOKEN_CHECK_INTERVAL = 6 * 3600
@@ -99,6 +128,7 @@ _URL_RE = re.compile(r"https?://[^\s<>\"']+[^\s<>\"'.,;:!?)]")
 _CAMPAIGN_PATH_RE = re.compile(r"/c/([a-z0-9][a-z0-9-]*)")
 _STATUS_PATH_RE = re.compile(r"/c/([a-z0-9][a-z0-9-]*)/status")
 _SOURCE_PATH_RE = re.compile(r"/c/([a-z0-9][a-z0-9-]*)/source/([a-z0-9][a-z0-9._-]*)")
+_VIDEO_PATH_RE = re.compile(r"/c/([a-z0-9][a-z0-9-]*)/video/([a-z0-9][a-z0-9._-]*)")
 STATIC_DIR = Path(__file__).parent / "static"
 _STATIC_FILES = {
     "galaxy-mark.svg": "image/svg+xml",
@@ -108,9 +138,13 @@ _STATIC_FILES = {
 _IMAGE_PATH_RE = re.compile(r"/c/([a-z0-9][a-z0-9-]*)/image/([a-z0-9][a-z0-9._-]*)")
 # Uploads with these endings are images even when they are not valid ones (the error then says so)
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".heic", ".bmp", ".tif", ".tiff")
+_VIDEO_SUFFIXES = (".srt", ".vtt", ".mp4", ".webm")
+VIDEO_FILE_ACCEPT = ".srt,.vtt,.mp4,.webm,video/mp4,video/webm,text/vtt"
 FILE_ACCEPT = (
-    f".pdf,.docx,.txt,.md,.markdown,application/pdf,{DOCX_TYPE},text/plain,text/markdown,{','.join(IMAGE_TYPES)}"
+    f".pdf,.docx,.txt,.md,.markdown,application/pdf,{DOCX_TYPE},text/plain,text/markdown,"
+    f"{','.join(IMAGE_TYPES)},{VIDEO_FILE_ACCEPT}"
 )
+_VIDEO_LINK_RE = re.compile(r"^(?:https?://\S+|/\S*)$")
 _GH_HANDLE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
@@ -340,6 +374,13 @@ def campaign_version(campaign: Campaign) -> str:
     """Hash of everything an approver signs off on; approving from a stale page is refused."""
     snapshot = {
         "authors": campaign.authors,
+        "video": [
+            campaign.video_url or "",
+            campaign.video_title,
+            campaign.video_series_url,
+            campaign.video_thumbnail or "",
+            [[a.name, a.sha256, a.size] for a in campaign.video_assets],
+        ],
         "images": [[m.name, m.sha256, m.size, m.alt_text, m.alt_confirmed] for m in campaign.images],
         "items": {k: [i.enabled, i.published, i.content.strip(), i.images] for k, i in campaign.items.items()},
     }
@@ -359,8 +400,12 @@ def campaign_state(campaign: Campaign) -> str:
     return "draft"
 
 
-def _pending(campaign: Campaign) -> list[CampaignItem]:
-    return [i for i in campaign.items.values() if i.enabled and not i.published]
+def _pending(campaign: Campaign, include_broadcast: bool = True) -> list[CampaignItem]:
+    return [
+        i
+        for i in campaign.items.values()
+        if i.enabled and not i.published and (include_broadcast or i.platform != "galaxy_notification")
+    ]
 
 
 def _hub_authorship(campaign: Campaign) -> list[str]:
@@ -434,20 +479,82 @@ def _normalize_hub(campaign: Campaign, text: str) -> tuple[str, str | None]:
         return text, None
 
 
-def unsaved_edits(form: FormData) -> dict[str, str]:
+def _notification_dict(content: str) -> dict[str, Any]:
+    try:
+        _, data = parse_or_format_galaxy_notification(content)
+        return data
+    except ValueError:
+        return {
+            "source": "galaxy_outreach",
+            "variant": DEFAULT_VARIANT,
+            "expiration_hours": DEFAULT_EXPIRATION_HOURS,
+            "subject": "",
+            "message": content.strip(),
+            "action_links": [],
+        }
+
+
+def _notification_from_form(form: FormData, acc_id: str, saved_content: str) -> str | None:
+    """Build canonical notification JSON when structured fields or raw content were submitted."""
+    if f"content:{acc_id}" in form:
+        return form.get(f"content:{acc_id}")
+    if f"notif_subject:{acc_id}" not in form and f"notif_message:{acc_id}" not in form:
+        return None
+    saved = _notification_dict(saved_content)
+    subj = form.get(f"notif_subject:{acc_id}", saved["subject"])
+    msg = form.get(f"notif_message:{acc_id}", saved["message"])
+    variant = form.get(f"notif_variant:{acc_id}", saved["variant"]).strip().lower() or saved["variant"]
+    exp_raw = form.get(f"notif_exp:{acc_id}", str(saved["expiration_hours"])).strip()
+    try:
+        exp_hours = int(exp_raw) if exp_raw else int(saved["expiration_hours"])
+    except ValueError:
+        exp_hours = -1
+    links: list[dict[str, str]] = []
+    for idx in (1, 2):
+        lk_key, url_key = f"notif_label{idx}:{acc_id}", f"notif_url{idx}:{acc_id}"
+        default_link = saved["action_links"][idx - 1] if len(saved["action_links"]) >= idx else {"action_name": "", "link": ""}
+        lbl = form.get(lk_key, default_link["action_name"]).strip() if lk_key in form else default_link["action_name"]
+        lnk = form.get(url_key, default_link["link"]).strip() if url_key in form else default_link["link"]
+        if lbl or lnk:
+            links.append({"action_name": lbl, "link": lnk})
+    obj = {
+        "source": saved.get("source") or "galaxy_outreach",
+        "variant": variant,
+        "expiration_hours": exp_hours,
+        "subject": " ".join(subj.split()),
+        "message": msg.replace("\r\n", "\n").strip(),
+        "action_links": links,
+    }
+    return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+def unsaved_edits(form: FormData, campaign: Campaign | None = None) -> dict[str, str]:
     """What the user typed on their page: changed fields (name -> submitted text), plus an unsent chat message."""
     edits: dict[str, str] = {}
     if "authors" in form and _content_hash(form.get("authors")) != form.get("authors_orig"):
         edits["authors"] = form.get("authors")
+    for vfield in ("video_url", "video_title", "video_series_url", "video_thumbnail"):
+        if vfield in form and _content_hash(form.get(vfield)) != form.get(f"{vfield}_orig"):
+            edits[vfield] = form.get(vfield)
+    seen_notif: set[str] = set()
     for key in form.fields:
         if key.startswith("content:"):
             orig = form.get(f"orig:{key[len('content:'):]}")
+            if _content_hash(form.get(key)) != orig:
+                edits[key] = form.get(key)
+        elif key.startswith("notif_subject:"):
+            acc_id = key[len("notif_subject:") :]
+            if acc_id in seen_notif:
+                continue
+            seen_notif.add(acc_id)
+            saved_item = campaign.items.get(acc_id) if campaign else None
+            built = _notification_from_form(form, acc_id, saved_item.content if saved_item else "")
+            if built is not None and _content_hash(built) != form.get(f"orig:{acc_id}"):
+                edits[f"content:{acc_id}"] = built
         elif key.startswith("alt:"):
             orig = form.get(f"altorig:{key[len('alt:'):]}")
-        else:
-            continue
-        if _content_hash(form.get(key)) != orig:
-            edits[key] = form.get(key)
+            if _content_hash(form.get(key)) != orig:
+                edits[key] = form.get(key)
     for key in ("chat_message", "source_urls"):
         if form.get(key).strip():
             edits[key] = form.get(key)
@@ -457,9 +564,17 @@ def unsaved_edits(form: FormData) -> dict[str, str]:
 def edit_conflicts(campaign: Campaign, form: FormData, edits: dict[str, str]) -> list[str]:
     """Edited fields whose saved value also changed after the page was rendered (someone else, or the AI)."""
     conflicts = []
+    video_saved = {
+        "video_url": campaign.video_url or "",
+        "video_title": campaign.video_title,
+        "video_series_url": campaign.video_series_url,
+        "video_thumbnail": campaign.video_thumbnail or "",
+    }
     for key, new in edits.items():
         if key == "authors":
             label, orig, saved = "Galaxy Hub authors", form.get("authors_orig"), ", ".join(campaign.authors)
+        elif key in video_saved:
+            label, orig, saved = key.replace("_", " "), form.get(f"{key}_orig"), video_saved[key]
         elif key.startswith("content:"):
             item = campaign.items.get(key[len("content:") :])
             if item is None or item.published or not item.enabled:
@@ -479,7 +594,7 @@ def edit_conflicts(campaign: Campaign, form: FormData, edits: dict[str, str]) ->
 
 
 def apply_form_edits(campaign: Campaign, form: FormData, user: str) -> tuple[bool, list[tuple[str, str]]]:
-    """Apply hand edits (authors, drafts, alt text) the user actually made on their page.
+    """Apply hand edits (authors, video metadata, drafts, alt text) the user actually made on their page.
 
     Each field carries a hash of what the page was rendered with; fields the user left untouched are skipped
     so concurrent edits by others (or the AI) aren't clobbered (fields both sides changed are refused earlier, see
@@ -498,26 +613,77 @@ def apply_form_edits(campaign: Campaign, form: FormData, user: str) -> tuple[boo
             campaign.log(user, "authors", ", ".join(authors) or "(none)")
             changed = authors_changed = True
 
+    video_changed = False
+    if "video_url" in form and _content_hash(form.get("video_url")) != form.get("video_url_orig"):
+        raw_vurl = form.get("video_url").strip()
+        if raw_vurl and not _VIDEO_LINK_RE.match(raw_vurl):
+            notes.append(("error", "Video URL must start with https://, http://, or /"))
+        elif (raw_vurl or None) != campaign.video_url:
+            campaign.video_url = raw_vurl or None
+            video_changed = True
+    if "video_title" in form and _content_hash(form.get("video_title")) != form.get("video_title_orig"):
+        vtitle = " ".join(form.get("video_title").split())
+        if vtitle != campaign.video_title:
+            campaign.video_title = vtitle
+            video_changed = True
+    if "video_series_url" in form and _content_hash(form.get("video_series_url")) != form.get("video_series_url_orig"):
+        vseries = form.get("video_series_url").strip()
+        if vseries and not _VIDEO_LINK_RE.match(vseries):
+            notes.append(("error", "Video series URL must start with https://, http://, or /"))
+        elif vseries != campaign.video_series_url:
+            campaign.video_series_url = vseries
+            video_changed = True
+    if "video_thumbnail" in form and _content_hash(form.get("video_thumbnail")) != form.get("video_thumbnail_orig"):
+        vthumb = form.get("video_thumbnail").strip() or None
+        if vthumb and campaign.image(vthumb) is None:
+            notes.append(("error", f"Thumbnail image {vthumb} is not in Files"))
+        elif vthumb != campaign.video_thumbnail:
+            campaign.video_thumbnail = vthumb
+            video_changed = True
+    if video_changed:
+        attach_video_thumbnail_to_socials(campaign)
+        campaign.log(user, "video", campaign.video_url or campaign.video_thumbnail or "(cleared)")
+        changed = True
+
     edited = []
     for acc_id, item in campaign.items.items():
-        key = f"content:{acc_id}"
-        if key not in form or item.published or not item.enabled:
+        if item.published or not item.enabled:
             continue
-        new = form.get(key).replace("\r\n", "\n").strip()
-        if _content_hash(new) == form.get(f"orig:{acc_id}"):
-            continue  # untouched on this page
-        if item.platform == "galaxy_hub" and new:
-            new, problem = _normalize_hub(campaign, new)
-            if problem:  # saved as typed, so nothing is lost; approval waits until it is fixed
-                notes.append(("error", f"{item.account_name}: {problem}"))
+        if item.platform == "galaxy_notification":
+            submitted = _notification_from_form(form, acc_id, item.content)
+            if submitted is None:
+                continue
+            new = submitted.replace("\r\n", "\n").strip()
+            if _content_hash(new) == form.get(f"orig:{acc_id}"):
+                continue
+            if new:
+                try:
+                    new, _ = parse_or_format_galaxy_notification(new)
+                except ValueError as exc:
+                    notes.append(("error", f"{item.account_name}: {exc}"))
+        else:
+            key = f"content:{acc_id}"
+            if key not in form:
+                continue
+            new = form.get(key).replace("\r\n", "\n").strip()
+            if _content_hash(new) == form.get(f"orig:{acc_id}"):
+                continue  # untouched on this page
+            if item.platform == "galaxy_hub" and new:
+                new, problem = _normalize_hub(campaign, new)
+                if problem:  # saved as typed, so nothing is lost; approval waits until it is fixed
+                    notes.append(("error", f"{item.account_name}: {problem}"))
         if new != item.content.strip():
             item.content = new
             edited.append(acc_id)
             sync_hub_images(campaign, item, place=False)  # an image line typed into the article puts it there
-    if authors_changed:
+            sync_hub_video(campaign, item)
+    if authors_changed or video_changed:
         for acc_id, item in campaign.items.items():
             if item.platform == "galaxy_hub" and not item.published and acc_id not in edited and item.content.strip():
-                item.content = _normalize_hub(campaign, item.content)[0]
+                if authors_changed:
+                    item.content = _normalize_hub(campaign, item.content)[0]
+                if video_changed:
+                    sync_hub_video(campaign, item)
     if edited:
         campaign.log(user, "edited", ", ".join(edited))
         changed = True
@@ -552,13 +718,18 @@ def is_image_upload(up: Upload) -> bool:
     return bool(sniff_image_type(up.data)) or up.filename.lower().endswith(_IMAGE_SUFFIXES)
 
 
-def split_uploads(form: FormData) -> tuple[list[Upload], list[tuple[str, bytes]], list[str]]:
-    """The Files field and the web-pages box: (images, other files as (name, bytes), links)."""
+def is_video_upload(up: Upload) -> bool:
+    return bool(sniff_video_clip_type(up.data)) or up.filename.lower().endswith(_VIDEO_SUFFIXES)
+
+
+def split_uploads(form: FormData) -> tuple[list[Upload], list[tuple[str, bytes]], list[str], list[tuple[str, bytes]]]:
+    """The unified Files field and the web-pages box: (images, source docs as (name, bytes), links, video/srt assets)."""
     uploads = [u for u in form.files.get("file:files", []) if u.filename or u.data]
     images = [u for u in uploads if is_image_upload(u)]
-    files = [(u.filename, u.data) for u in uploads if not is_image_upload(u)]
+    videos = [(u.filename, u.data) for u in uploads if not is_image_upload(u) and is_video_upload(u)]
+    files = [(u.filename, u.data) for u in uploads if not is_image_upload(u) and not is_video_upload(u)]
     links = [line.strip() for line in form.get("source_urls").splitlines() if line.strip()]
-    return images, files, links
+    return images, files, links, videos
 
 
 def source_room(campaign: Campaign, files: int, links: int, chars: int = 0) -> str | None:
@@ -720,13 +891,13 @@ code { font-family:var(--mono); font-size:.875em; background:#f3f4f6; color:var(
 .hub tr:nth-child(even) td { background:rgba(37,83,123,.03); }
 
 /* forms */
-textarea, input[type=text], input[type=url] {
+textarea, input[type=text], input[type=url], select {
   width:100%; background:#fff; color:var(--dark); border:1px solid #b9cde0; border-radius:6px; padding:10px 12px;
   font:15px/1.5 "Atkinson Hyperlegible", system-ui, sans-serif; transition:border-color .15s, box-shadow .15s; }
 .cols textarea, .img textarea { font:14px/1.5 var(--mono); }
-textarea:focus, input[type=text]:focus, input[type=url]:focus {
+textarea:focus, input[type=text]:focus, input[type=url]:focus, select:focus {
   outline:none; border-color:var(--primary); box-shadow:0 0 0 3px rgba(255,215,0,.55); }
-textarea[readonly], input[readonly] { background:#f4f7fa; color:var(--grey); }
+textarea[readonly], input[readonly], select:disabled { background:#f4f7fa; color:var(--grey); }
 input[type=file] { color:var(--muted); font-size:14px; }
 input[type=checkbox] { accent-color:var(--primary); width:16px; height:16px; }
 .row { display:flex; gap:8px; margin-top:8px; align-items:flex-start; } .row > textarea, .row > input { flex:1; }
@@ -858,6 +1029,24 @@ span.use.on { opacity:.75; }
 button.sending { opacity:.75; cursor:progress; }
 #overlay { position:fixed; inset:0; background:rgba(44,49,67,.88); color:#fff; display:flex; align-items:center;
            justify-content:center; font-size:20px; z-index:10; } #overlay[hidden] { display:none; }
+/* video card & Galaxy broadcast notification banner */
+.video-preview-card { border:1px solid var(--line); border-left:4px solid var(--gold); border-radius:8px; padding:12px 14px;
+                      margin:12px 0; background:var(--bg); }
+.video-preview-card img { max-height:200px; width:auto; display:block; margin-bottom:8px; border-radius:6px; }
+.bcast-banner { border-radius:8px; padding:14px 18px; border:1px solid #b7cfe6; border-left:5px solid var(--primary);
+                background:#f2f8fd; color:var(--dark); margin-bottom:14px; }
+.bcast-banner.v-warning { background:#fff8d6; border-color:#f0d24a; border-left-color:var(--gold-dark); color:#4d3b00; }
+.bcast-banner.v-urgent { background:#fdecea; border-color:#f3b5ad; border-left-color:var(--bad); color:#5c1a14; }
+.bcast-meta { display:flex; justify-content:space-between; gap:8px; font-size:12px; margin-bottom:6px; flex-wrap:wrap; }
+.bcast-subj { font-weight:700; font-size:17px; margin-bottom:4px; }
+.bcast-msg p { margin:4px 0; font-size:15px; }
+.bcast-links { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+.bcast-btn { display:inline-block; padding:5px 12px; border-radius:6px; background:var(--primary); color:#fff !important;
+             text-decoration:none; font-size:13px; font-weight:700; }
+.bcast-export pre { background:#1f2937; color:#f3f4f6; padding:10px 12px; border-radius:6px; overflow:auto;
+                    font:12px/1.45 var(--mono); max-height:220px; margin:6px 0; }
+.notif-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:8px 0; }
+@media (max-width:640px) { .notif-grid { grid-template-columns:1fr; } }
 """
 
 _JS = r"""
@@ -939,6 +1128,22 @@ document.querySelectorAll('textarea[data-counter]').forEach(t => t.addEventListe
   const v = t.value.trim(), n = kind === 'x' ? xlen(v) : [...v].length;
   c.textContent = kind === 'hub' ? n + ' chars' : n + ' / ' + max + ' chars';
   c.classList.toggle('over', kind !== 'hub' && n > max);
+}));
+document.querySelectorAll('input[data-counter]').forEach(inp => inp.addEventListener('input', () => {
+  const c = document.getElementById(inp.dataset.counter), max = +inp.dataset.max;
+  const n = [...inp.value.trim()].length;
+  c.textContent = n + ' / ' + max + ' chars';
+  c.classList.toggle('over', n > max);
+}));
+document.querySelectorAll('[data-copy]').forEach(btn => btn.addEventListener('click', async () => {
+  const src = document.getElementById(btn.dataset.copy);
+  if (!src || !navigator.clipboard) return;
+  const prev = btn.textContent;
+  try {
+    await navigator.clipboard.writeText(src.textContent);
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = prev; }, 1600);
+  } catch (err) { btn.textContent = 'Copy failed'; }
 }));
 const chatInput = document.getElementById('chat-input');
 if (chatInput) chatInput.addEventListener('keydown', e => {
@@ -1171,6 +1376,83 @@ def _source_href(slug: str, name: str) -> str:
     return f"/c/{slug}/source/{urllib.parse.quote(name)}"
 
 
+def _video_href(slug: str, name: str) -> str:
+    return f"/c/{slug}/video/{urllib.parse.quote(name)}"
+
+
+def _video_panel(app: DashboardApp, campaign: Campaign, locked: bool, kept: dict[str, str]) -> str:
+    """Video / cartoon episode card settings & assets (.srt/.vtt subtitles, .mp4/.webm clips, thumbnail)."""
+    open_ = bool(_pending(campaign))
+    has_video = bool(
+        campaign.video_url
+        or campaign.video_title
+        or campaign.video_series_url
+        or campaign.video_thumbnail
+        or campaign.video_assets
+    )
+    if not open_ and not has_video:
+        return ""
+    dis, ro = (" disabled", " readonly") if locked or not open_ else ("", "")
+    vurl = kept.get("video_url", campaign.video_url or "")
+    vtitle = kept.get("video_title", campaign.video_title)
+    vseries = kept.get("video_series_url", campaign.video_series_url)
+    vthumb = kept.get("video_thumbnail", campaign.video_thumbnail or "")
+
+    thumb_opts = ['<option value="">(None)</option>']
+    for m in campaign.images:
+        sel = " selected" if m.name == vthumb else ""
+        thumb_opts.append(f'<option value="{html.escape(m.name)}"{sel}>{html.escape(m.name)}</option>')
+
+    vid = youtube_video_id(vurl)
+    embed_note = (
+        f'<div class="muted" style="margin-top:4px;">Galaxy Hub YouTube nocookie embed: '
+        f"<code>{html.escape(youtube_nocookie_embed_url(vid))}</code></div>"
+        if vid
+        else ""
+    )
+
+    asset_rows = []
+    for a in campaign.video_assets:
+        href = _video_href(campaign.slug, a.name)
+        rm = (
+            f' <button type="submit" name="action" value="rmvid:{html.escape(a.name)}" class="small btn-bad"{dis}'
+            f' data-confirm="Remove video asset {html.escape(a.name)}?">Remove</button>'
+            if open_
+            else ""
+        )
+        asset_rows.append(
+            f'<li><a href="{href}" download>{html.escape(a.name)}</a> '
+            f'<span class="muted">{a.kind} · {_human_size(a.size)}</span>{rm}</li>'
+        )
+    assets_html = f'<div class="files-sub sources"><b>Video &amp; subtitle assets</b><ul>{"".join(asset_rows)}</ul></div>' if asset_rows else ""
+
+    save_btn = (
+        f'<div class="row"><button type="submit" name="action" value="save" class="small"{dis}>Save video settings</button> '
+        '<span class="muted">Upload thumbnails (PNG/JPEG/GIF), subtitles (.srt/.vtt) or short .mp4 clips in <a href="#files">Files</a> below.</span></div>'
+        if open_
+        else ""
+    )
+
+    return f"""<div class="panel" id="video"><b>Video / Cartoon Card</b>
+    <span class="muted">Optional YouTube / video URL, thumbnail, subtitles (.srt) or short .mp4 clip. Renders a responsive
+    <code>youtube-nocookie.com</code> embed on Galaxy Hub and links the video across social drafts.</span>
+    <div class="notif-grid" style="margin-top:10px;">
+      <div><label class="muted field-hint">Video / YouTube URL</label>
+        <input type="text" name="video_url" value="{html.escape(vurl)}" placeholder="https://youtu.be/... or /this-galactic-life/"{ro}>
+        <input type="hidden" name="video_url_orig" value="{_content_hash(campaign.video_url or '')}">{embed_note}</div>
+      <div><label class="muted field-hint">Episode / video title (caption)</label>
+        <input type="text" name="video_title" value="{html.escape(vtitle)}" placeholder="e.g. This Galactic Life Ep. 1: Sam &amp; Bam"{ro}>
+        <input type="hidden" name="video_title_orig" value="{_content_hash(campaign.video_title)}"></div>
+      <div><label class="muted field-hint">Series link (e.g. <code>/this-galactic-life/</code>)</label>
+        <input type="text" name="video_series_url" value="{html.escape(vseries)}" placeholder="/this-galactic-life/"{ro}>
+        <input type="hidden" name="video_series_url_orig" value="{_content_hash(campaign.video_series_url)}"></div>
+      <div><label class="muted field-hint">Thumbnail image (from Files)</label>
+        <select name="video_thumbnail"{dis}>{"".join(thumb_opts)}</select>
+        <input type="hidden" name="video_thumbnail_orig" value="{_content_hash(campaign.video_thumbnail or '')}"></div>
+    </div>
+    {save_btn}{assets_html}</div>"""
+
+
 def _source_rows(app: DashboardApp, campaign: Campaign, removable: bool, dis: str) -> str:
     """Each document or web page the AI reads: its download, facts, and a preview of its text."""
     folder = sources_dir(campaign.slug, app.campaigns_dir)
@@ -1353,6 +1635,9 @@ def render_index(
     channels = _channel_grid(app.cfg, set(form.getlist("accounts")) if form else None)
     prompt = form.get("prompt") if form else ""
     url = form.get("url") if form else ""
+    video_url = form.get("video_url") if form else ""
+    video_title = form.get("video_title") if form else ""
+    video_series_url = form.get("video_series_url") if form else ""
     source_urls = form.get("source_urls") if form else ""
     hub_id = {a[0].lower(): a[0] for a in hub_authors()}.get(viewer.user.lower(), viewer.user)
     authors = form.get("authors") if form else hub_id  # GitHub logins ignore case, Hub IDs do not
@@ -1396,6 +1681,15 @@ def render_index(
         Word (.docx), text or Markdown; up to {MAX_SOURCE_FILES} files, {MAX_SOURCE_BYTES // (1024 * 1024)} MB each.</span>
       <textarea name="source_urls" rows="2" aria-label="Web pages for the AI to read"
         placeholder="Web pages to read, one link per line (up to {MAX_SOURCE_LINKS})">{html.escape(source_urls)}</textarea></div>
+    <details class="field"{' open' if (video_url or video_title or video_series_url) else ''}>
+      <summary class="muted" style="cursor:pointer;"><b>Video / Cartoon episode (optional)</b> — YouTube nocookie embed, series link, .srt subtitles, or .mp4 clip</summary>
+      <div class="notif-grid" style="margin-top:8px;">
+        <input type="text" name="video_url" placeholder="YouTube or video URL (e.g. https://youtu.be/...)" value="{html.escape(video_url)}">
+        <input type="text" name="video_title" placeholder="Video / episode caption (optional)" value="{html.escape(video_title)}">
+        <input type="text" name="video_series_url" placeholder="Series page (optional, e.g. /this-galactic-life/)" value="{html.escape(video_series_url)}">
+      </div>
+      <div class="muted" style="margin-top:4px;">Drop thumbnail images, <code>.srt</code>/<code>.vtt</code> subtitles, or short <code>.mp4</code> clips into the Files selector above.</div>
+    </details>
     <div class="field"><span class="muted field-hint">Galaxy Hub authors: people and organisations from the Hub's
       CONTRIBUTORS.yaml and ORGANISATIONS.yaml (contributor IDs, usually GitHub handles)</span>
       {_author_picker(authors)}</div>
@@ -1415,10 +1709,51 @@ def render_index(
     return _page(app, "Outreach Studio", body, viewer)
 
 
-def _render_hub_preview(content: str, slug: str) -> str:
+_HUB_VIDEO_PREVIEW_RE = re.compile(r"<!-- outreach-video-start -->(.*?)<!-- outreach-video-end -->", flags=re.S)
+
+
+def _render_hub_video_card(campaign: Campaign | None, slug: str, content: str) -> str:
+    """Safe preview card for an embedded video inside the Hub preview (keeps CSP default-src 'none' strict)."""
+    vurl = campaign.video_url if campaign else None
+    vtitle = (campaign.video_title if campaign else "") or "Campaign video"
+    vseries = campaign.video_series_url if campaign else ""
+    vthumb = campaign.video_thumbnail if campaign else None
+    m_iframe = re.search(r"https://www\.youtube-nocookie\.com/embed/([A-Za-z0-9_-]{6,20})", content)
+    vid = m_iframe.group(1) if m_iframe else youtube_video_id(vurl)
+    if not vid and not vurl and not (campaign and campaign.video_assets):
+        return ""
+    thumb_html = (
+        f'<img src="{html.escape(_image_url(slug, vthumb))}" alt="{html.escape(vtitle)}">'
+        if vthumb and MEDIA_NAME_RE.fullmatch(vthumb)
+        else ""
+    )
+    if vid:
+        embed = youtube_nocookie_embed_url(vid)
+        watch = vurl or f"https://youtu.be/{vid}"
+        line = (
+            f'<b>▶ {html.escape(vtitle)}</b><div class="muted">YouTube nocookie embed: '
+            f'<code>{html.escape(embed)}</code> · <a href="{html.escape(watch)}" target="_blank" rel="noopener noreferrer">Open video ↗</a></div>'
+        )
+    elif vurl:
+        line = f'<b>▶ <a href="{html.escape(vurl)}" target="_blank" rel="noopener noreferrer">{html.escape(vtitle)} ↗</a></b>'
+    else:
+        clips = ", ".join(a.name for a in (campaign.video_assets if campaign else []) if a.kind == "clip")
+        line = f"<b>▶ Native video clip:</b> <code>{html.escape(clips)}</code>"
+    series_html = (
+        f'<div class="muted" style="margin-top:4px;">Series link: <a href="{html.escape(vseries)}" target="_blank" rel="noopener noreferrer">{html.escape(vseries)}</a></div>'
+        if vseries
+        else ""
+    )
+    return f'<div class="video-preview-card">{thumb_html}{line}{series_html}</div>'
+
+
+def _render_hub_preview(content: str, slug: str, campaign: Campaign | None = None) -> str:
     meta, body = _split_frontmatter(content)
+    token_marker = "OUTREACHVIDEOCARDPLACEHOLDER99281"
+    has_marker = bool(_HUB_VIDEO_PREVIEW_RE.search(body))
+    clean_body = _HUB_VIDEO_PREVIEW_RE.sub(f"\n\n{token_marker}\n\n", body) if has_marker else body
     env: dict[str, Any] = {}
-    tokens = _md.parse(body, env)
+    tokens = _md.parse(clean_body, env)
     for tok in tokens:
         for child in tok.children or []:
             if child.type != "image":
@@ -1428,6 +1763,9 @@ def _render_hub_preview(content: str, slug: str) -> str:
             if MEDIA_NAME_RE.fullmatch(name):
                 child.attrSet("src", _image_url(slug, name))
     rendered = _md.renderer.render(tokens, _md.options, env)
+    if has_marker:
+        card_html = _render_hub_video_card(campaign, slug, content)
+        rendered = rendered.replace(f"<p>{token_marker}</p>", card_html).replace(token_marker, card_html)
     raw_tags = meta.get("tags") or []
     tags = "".join(f"<span>{html.escape(str(t))}</span>" for t in (raw_tags if isinstance(raw_tags, list) else [raw_tags]))
     return (
@@ -1439,11 +1777,11 @@ def _render_hub_preview(content: str, slug: str) -> str:
 
 def _render_preview(campaign: Campaign, item: CampaignItem) -> str:
     if item.platform == "galaxy_hub":
-        return _render_hub_preview(item.content, campaign.slug)
+        return _render_hub_preview(item.content, campaign.slug, campaign=campaign)
     thumbs = "".join(
         f'<img src="{html.escape(_image_url(campaign.slug, m.name))}" alt="{html.escape(m.alt_text)}">'
         for name in item.images
-        if (m := campaign.image(name))
+        for m in ([campaign.image(name)] if campaign.image(name) else [])
     )
     return f'<div class="social">{_linkify(item.content)}</div>' + (f'<div class="thumbs">{thumbs}</div>' if thumbs else "")
 
@@ -1478,7 +1816,176 @@ def _style_notes(content: str, limit: int = 12) -> str:
     )
 
 
-def _render_card(campaign: Campaign, item: CampaignItem, viewer: Viewer, busy: bool, kept: dict[str, str]) -> str:
+def _render_notification_card(
+    app: DashboardApp,
+    campaign: Campaign,
+    item: CampaignItem,
+    viewer: Viewer,
+    busy: bool,
+    kept: dict[str, str],
+) -> str:
+    aid = html.escape(item.account_id)
+    acc = app.cfg.accounts.get(item.account_id)
+    saved_data = _notification_dict(item.content)
+    shown_raw = kept.get(f"content:{item.account_id}", item.content)
+    shown = _notification_dict(shown_raw)
+    unsaved = (
+        '<div class="warnbox">Not saved: your edits from the last submit (the preview shows the saved version).</div>'
+        if f"content:{item.account_id}" in kept
+        else ""
+    )
+
+    subj_len = len(saved_data["subject"])
+    msg_len = len(saved_data["message"])
+    over = subj_len > SUBJECT_MAX_LENGTH or msg_len > MESSAGE_MAX_LENGTH
+
+    if item.published:
+        badge = '<span class="badge b-published">PUBLISHED</span>'
+    elif item.publish_error:
+        badge = '<span class="badge b-failed">FAILED</span>'
+    else:
+        badge = '<span class="badge b-draft">DRAFT</span>'
+
+    link_html = (
+        f'<p style="margin:4px 0;"><a href="{html.escape(item.publish_url)}" target="_blank" rel="noopener noreferrer">'
+        f"Open Galaxy notifications admin ↗</a></p>"
+        if item.publish_url
+        else ""
+    )
+    failure = (
+        f'<p style="margin:4px 0;color:var(--bad);">⚠ {html.escape(item.publish_error)}</p>'
+        if item.publish_error and not item.published
+        else ""
+    )
+    style_notes = "" if item.published else _style_notes(item.content)
+
+    # Banner preview from saved draft
+    msg_rendered = _md.render(saved_data["message"]) if saved_data["message"] else '<p class="muted">(empty message)</p>'
+    btns = "".join(
+        f'<a class="bcast-btn" href="{html.escape(a["link"])}" target="_blank" rel="noopener noreferrer">'
+        f'{html.escape(a["action_name"] or a["link"])}</a>'
+        for a in saved_data["action_links"]
+        if a.get("action_name") or a.get("link")
+    )
+    variant_cls = f"v-{saved_data['variant']}" if saved_data["variant"] in VARIANTS else "v-info"
+    try:
+        json_payload = export_broadcast_json(item.content)
+        curl_payload = export_broadcast_curl(item.content, galaxy_url=galaxy_admin_settings(acc)[0])
+    except ValueError:
+        json_payload = item.content
+        curl_payload = "# Fix JSON / notification fields first"
+
+    preview_col = f"""<div class="preview">
+      <div class="bcast-banner {variant_cls}">
+        <div class="bcast-meta">
+          <span><b>{html.escape(saved_data['variant'].upper())}</b> · <code>{html.escape(saved_data['source'])}</code></span>
+          <span>Expires +{int(saved_data['expiration_hours'])}h</span>
+        </div>
+        <div class="bcast-subj">{html.escape(saved_data['subject'] or '(no subject)')}</div>
+        <div class="bcast-msg">{msg_rendered}</div>
+        {f'<div class="bcast-links">{btns}</div>' if btns else ''}
+      </div>
+      <div class="bcast-export">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <b><code>/api/notifications/broadcast</code> JSON</b>
+          <button type="button" class="small" data-copy="payload-{aid}">Copy JSON payload</button>
+          <button type="button" class="small" data-copy="curl-{aid}">Copy curl</button>
+        </div>
+        <pre id="payload-{aid}">{html.escape(json_payload)}</pre>
+        <details><summary class="muted" style="cursor:pointer;">Show curl command</summary>
+          <pre id="curl-{aid}">{html.escape(curl_payload)}</pre></details>
+      </div>
+    </div>"""
+
+    ro = " readonly" if busy or item.published else ""
+    dis = " disabled" if busy or item.published else ""
+    v_opts = "".join(
+        f'<option value="{v}"{" selected" if shown["variant"] == v else ""}>{v}</option>'
+        for v in VARIANTS
+    )
+    l1 = shown["action_links"][0] if len(shown["action_links"]) >= 1 else {"action_name": "", "link": ""}
+    l2 = shown["action_links"][1] if len(shown["action_links"]) >= 2 else {"action_name": "", "link": ""}
+
+    # Gated publish button on the card
+    target_url, _ = galaxy_admin_settings(acc)
+    has_creds = has_galaxy_admin_credentials(acc)
+    probs = [] if item.published else item_problems(campaign, item.account_id)
+    if item.published:
+        pub_box = '<div class="muted" style="margin-top:10px;">Broadcast published.</div>'
+    elif not viewer.can_publish:
+        pub_box = (
+            '<div style="margin-top:10px;"><button type="button" class="small btn-go" disabled>Publish broadcast</button> '
+            '<span class="muted">Only approvers can publish Galaxy broadcasts (or copy the JSON payload).</span></div>'
+        )
+    elif not has_creds:
+        pub_box = (
+            '<div style="margin-top:10px;"><button type="button" class="small btn-go" disabled>Publish broadcast</button> '
+            f'<span class="muted">Set <code>GALAXY_ADMIN_API_KEY</code> in <code>.env</code> to POST directly to '
+            f'<code>{html.escape(target_url)}</code>, or copy the JSON / curl payload.</span></div>'
+        )
+    elif probs:
+        pub_box = (
+            '<div style="margin-top:10px;"><button type="button" class="small btn-go" disabled>Publish broadcast</button> '
+            f'<span class="muted">Fix validation issues before broadcasting ({html.escape("; ".join(probs))}).</span></div>'
+        )
+    else:
+        pub_box = (
+            f'<div style="margin-top:10px;"><button type="submit" name="action" value="broadcast:{aid}" class="small btn-go"'
+            f'{" disabled" if busy else ""} '
+            f'data-confirm="Broadcast this notification to ALL users on {html.escape(target_url)} now?">'
+            f"Publish broadcast to {html.escape(target_url)}</button> "
+            '<span class="muted">Never auto-published by bulk Approve; sends immediately on click.</span></div>'
+        )
+
+    shown_subj_len = len(shown["subject"])
+    return f"""<section class="card" id="{aid}">
+  <div class="card-head">
+    <div><span class="chip">{aid}</span> <span class="muted">{html.escape(item.platform)}</span><h3>{html.escape(item.account_name)}</h3></div>
+    <div>{badge}<div class="count{' over' if over else ''}" id="cnt-{aid}">{msg_len} / {MESSAGE_MAX_LENGTH} chars</div></div>
+  </div>
+  {link_html}{failure}{style_notes}
+  <div class="cols">
+    {preview_col}
+    <div>{unsaved}
+      <div><label class="muted field-hint">Subject (max {SUBJECT_MAX_LENGTH} chars)</label>
+        <input type="text" name="notif_subject:{aid}" value="{html.escape(shown['subject'])}"
+          data-max="{SUBJECT_MAX_LENGTH}" data-counter="cnt-subj-{aid}"{ro}>
+        <div class="count{' over' if shown_subj_len > SUBJECT_MAX_LENGTH else ''}" id="cnt-subj-{aid}">{shown_subj_len} / {SUBJECT_MAX_LENGTH} chars</div>
+      </div>
+      <div style="margin-top:6px;"><label class="muted field-hint">Message (Markdown, max {MESSAGE_MAX_LENGTH} chars)</label>
+        <textarea name="notif_message:{aid}" rows="4" data-max="{MESSAGE_MAX_LENGTH}" data-kind="plain" data-counter="cnt-{aid}"{ro}>
+{html.escape(shown['message'])}</textarea>
+      </div>
+      <div class="notif-grid">
+        <div><label class="muted field-hint">Variant</label>
+          <select name="notif_variant:{aid}"{dis}>{v_opts}</select></div>
+        <div><label class="muted field-hint">Expiration (hours, default 48)</label>
+          <input type="text" inputmode="numeric" name="notif_exp:{aid}" value="{html.escape(str(shown['expiration_hours']))}"{ro}></div>
+      </div>
+      <div style="margin-top:6px;"><label class="muted field-hint">Action link 1 (button label + URL)</label>
+        <div class="notif-grid">
+          <input type="text" name="notif_label1:{aid}" placeholder="Button label (e.g. Explore Galaxy Agents)" value="{html.escape(l1['action_name'])}"{ro}>
+          <input type="text" name="notif_url1:{aid}" placeholder="https://galaxyproject.org/agents/" value="{html.escape(l1['link'])}"{ro}>
+        </div>
+      </div>
+      <div style="margin-top:6px;"><label class="muted field-hint">Action link 2 (optional)</label>
+        <div class="notif-grid">
+          <input type="text" name="notif_label2:{aid}" placeholder="Second button label (optional)" value="{html.escape(l2['action_name'])}"{ro}>
+          <input type="text" name="notif_url2:{aid}" placeholder="https://..." value="{html.escape(l2['link'])}"{ro}>
+        </div>
+      </div>
+      <input type="hidden" name="orig:{aid}" value="{_content_hash(item.content)}">
+      {pub_box}
+    </div>
+  </div>
+</section>"""
+
+
+def _render_card(
+    app: DashboardApp, campaign: Campaign, item: CampaignItem, viewer: Viewer, busy: bool, kept: dict[str, str]
+) -> str:
+    if item.platform == "galaxy_notification":
+        return _render_notification_card(app, campaign, item, viewer, busy, kept)
     aid = html.escape(item.account_id)
     text = kept.get(f"content:{item.account_id}", item.content)
     unsaved = (
@@ -1642,7 +2149,7 @@ def render_campaign(
     IDs, usually GitHub handles); written into the article's contributions.authorship</span>
     {picker}<input type="hidden" name="authors_orig" value="{_content_hash(authors_text)}">{warn}</div>"""
 
-    cards = "".join(_render_card(campaign, i, viewer, locked, kept) for i in campaign.items.values() if i.enabled)
+    cards = "".join(_render_card(app, campaign, i, viewer, locked, kept) for i in campaign.items.values() if i.enabled)
 
     buttons = []
     if pending and not busy and not any(i.content.strip() for i in pending):
@@ -1651,7 +2158,8 @@ def render_campaign(
         )
     if pending:
         buttons.append(f'<button type="submit" name="action" value="save"{dis}>Save edits</button>')
-        problems = approval_problems(campaign)
+        non_bcast_pending = _pending(campaign, include_broadcast=False)
+        problems = approval_problems(campaign, include_broadcast=not bool(non_bcast_pending))
         checklist = (
             '<ul class="checklist">' + "".join(f"<li>{html.escape(p)}</li>" for p in problems) + "</ul>"
             if problems
@@ -1659,13 +2167,17 @@ def render_campaign(
         )
         if not viewer.can_publish:
             buttons.append('<span class="muted">Only approvers can publish.</span>')
+        elif not non_bcast_pending:
+            buttons.append(
+                '<span class="muted">Use the gated Publish broadcast button on the Galaxy Broadcast card above (or copy JSON/curl).</span>'
+            )
         elif problems:
             buttons.append('<button type="button" class="btn-go" disabled>Approve &amp; publish</button>')
         else:
             buttons.append(
                 '<button type="submit" name="action" value="approve" class="btn-go" '
                 'data-confirm="Publish every unpublished channel now? This posts publicly.">Approve &amp; publish</button>'
-                '<span class="muted">Saves your edits first, then publishes. Published channels are skipped.</span>'
+                '<span class="muted">Saves your edits first, then publishes. Published channels (and Galaxy broadcasts) are skipped.</span>'
             )
         buttons.append(checklist)
     archive = "unarchive" if campaign.archived else "archive"
@@ -1676,11 +2188,17 @@ def render_campaign(
         f'{html.escape(e.action)} <span class="muted">{html.escape(e.detail[:300])}</span></li>'
         for e in reversed(campaign.history)
     )
+    video_line = (
+        f'<br><b>Video:</b> <a href="{html.escape(campaign.video_url)}" target="_blank" rel="noopener noreferrer">'
+        f"{html.escape(campaign.video_url)}</a>"
+        if campaign.video_url
+        else ""
+    )
     body = f"""<header class="page-header">
   <div class="meta-top"><span class="badge b-{state}">{state.upper()}</span> <span class="chip">{slug}</span>
   <span class="muted">created by <b>{html.escape(campaign.created_by or 'cli')}</b> {html.escape(_fmt_time(campaign.created_at))}{approved}</span></div>
   <h1>{html.escape(_heading(campaign))}</h1>
-  <p><b>Prompt:</b> {html.escape(campaign.prompt)}{url_line}</p>
+  <p><b>Prompt:</b> {html.escape(campaign.prompt)}{url_line}{video_line}</p>
 </header>
 {top}
 <form method="POST" action="/c/{slug}" enctype="multipart/form-data" class="busy">
@@ -1688,6 +2206,7 @@ def render_campaign(
   <input type="hidden" name="csrf" value="{html.escape(viewer.csrf)}">
   <input type="hidden" name="version" value="{campaign_version(campaign)}">
   {authors_panel}
+  {_video_panel(app, campaign, locked, kept)}
   {_files_panel(app, campaign, locked, kept)}
   {_render_chat(campaign, locked, kept.get("chat_message", ""), elapsed)}
   {cards}
@@ -1878,7 +2397,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", c)
         self._security_headers()
         self.end_headers()
-        self.wfile.write(data)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
 
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         data = json.dumps(payload).encode("utf-8")
@@ -1887,7 +2407,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self._security_headers()  # includes Cache-Control: no-store
         self.end_headers()
-        self.wfile.write(data)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
 
     def _redirect(self, location: str, cookies: list[str] | None = None) -> None:
         self.send_response(303)
@@ -1920,6 +2441,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send_html(render_campaign(self.app, campaign, viewer, messages, kept), status)
 
     # -- routes ------------------------------------------------------------
+
+    def do_HEAD(self) -> None:
+        self._head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self._head_only = False
 
     def do_GET(self) -> None:
         try:
@@ -1962,6 +2490,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         m = _SOURCE_PATH_RE.fullmatch(path)
         if m:
             return self._send_source(*m.groups())
+        m = _VIDEO_PATH_RE.fullmatch(path)
+        if m:
+            return self._send_video_asset(*m.groups())
         m = _STATUS_PATH_RE.fullmatch(path)
         if m:  # polled by a busy campaign page: it reloads once the job's label changes
             try:
@@ -1990,7 +2521,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
         self.end_headers()
-        self.wfile.write(data)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
 
     def _send_image(self, slug: str, name: str) -> None:
         if not SLUG_RE.match(slug) or not MEDIA_NAME_RE.fullmatch(name):
@@ -2019,7 +2551,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
         self.end_headers()
-        self.wfile.write(data)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
 
     def _send_source(self, slug: str, name: str) -> None:
         """A campaign's source file or its text. Files come from outside, so nothing renders as a page here: text
@@ -2045,7 +2578,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
         self.end_headers()
-        self.wfile.write(data)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
+
+    def _send_video_asset(self, slug: str, name: str) -> None:
+        if not SLUG_RE.match(slug) or not MEDIA_NAME_RE.fullmatch(name):
+            return self._send_html(render_message(self.app, None, "Not found."), 404)
+        try:
+            campaign = Campaign.load_slug(slug, self.app.campaigns_dir)
+        except FileNotFoundError:
+            return self._send_html(render_message(self.app, None, "Not found."), 404)
+        asset = campaign.video_asset(name)
+        folder = video_dir(slug, self.app.campaigns_dir).resolve()
+        target = (folder / name).resolve()
+        if asset is None or target.parent != folder or not target.is_file():
+            return self._send_html(render_message(self.app, None, "Not found."), 404)
+        data = target.read_bytes()
+        ctype = "text/plain; charset=utf-8" if asset.kind == "subtitles" else asset.content_type
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.send_header("Cache-Control", "private, no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        self.end_headers()
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
 
     def _auth_start(self) -> None:
         client_id, client_secret, _ = auth.oauth_settings()
@@ -2111,6 +2670,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         app = self.app
         prompt = form.get("prompt").strip()
         url = form.get("url").strip()
+        video_url = form.get("video_url").strip()
+        video_title = form.get("video_title").strip()
+        video_series_url = form.get("video_series_url").strip()
         selected = form.getlist("accounts")
         authors, bad = parse_authors(form.get("authors"))
         error = None
@@ -2120,6 +2682,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             error = "Pick at least one channel."
         elif url and not re.match(r"^https?://\S+$", url):
             error = "The link must start with http:// or https://"
+        elif video_url and not _VIDEO_LINK_RE.match(video_url):
+            error = "The video URL must start with https://, http://, or /"
+        elif video_series_url and not _VIDEO_LINK_RE.match(video_series_url):
+            error = "The video series URL must start with https://, http://, or /"
         elif bad:
             error = f"Not GitHub handles: {', '.join(bad)}"
         accounts: list[AccountConfig] = []
@@ -2136,24 +2702,46 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if len(running) >= MAX_ACTIVE_JOBS_PER_USER:
             error = f"You already have {len(running)} campaigns with a running job; start more once one finishes."
             return self._send_html(render_index(app, viewer, error, form), 429)
-        uploads, files, links = split_uploads(form)
+        uploads, files, links, v_uploads = split_uploads(form)
         images = [(u.filename, u.data) for u in uploads]
         problems = image_upload_problems(images)
+        probe = Campaign(slug="probe", prompt="", created_at="")
+        for vname, vdata in v_uploads:
+            vprob = video_asset_problem(probe, vname, vdata)
+            if vprob:
+                problems.append(vprob)
         if problems:
             error = "; ".join(problems) + ". Attach the files again."
             return self._send_html(render_index(app, viewer, error, form), 400)
         try:  # outside the lock: fetching pages can take a while
             sources = read_sources(files, links, scanned_ok=app.mock_llm or reads_scanned_pdfs())
         except SourceError as exc:
-            error = str(exc).rstrip(".") + "." + (" Attach the files again." if files or images else "")
+            error = str(exc).rstrip(".") + "." + (" Attach the files again." if files or images or v_uploads else "")
             return self._send_html(render_index(app, viewer, error, form), 400)
+
+        # If a video campaign starts with an uploaded image, use the first uploaded image as default video thumbnail
+        has_video = bool(video_url or video_title or video_series_url or v_uploads)
+        thumb_tuple = images[0] if (has_video and len(images) == 1) else None
+        rem_images = images[1:] if thumb_tuple else images
 
         # The AI picks images by what they show, so their alt text comes first
         first = "Drafting alt text…" if images else "Generating drafts…"
         with app.lock:
             campaign = new_campaign(
-                prompt, accounts, url=url or None, created_by=viewer.user, authors=authors,
-                campaigns_dir=app.campaigns_dir, sources=sources, images=images, busy=first,
+                prompt,
+                accounts,
+                url=url or None,
+                created_by=viewer.user,
+                authors=authors,
+                campaigns_dir=app.campaigns_dir,
+                sources=sources,
+                images=rem_images,
+                busy=first,
+                video_url=video_url or None,
+                video_title=video_title,
+                video_series_url=video_series_url,
+                video_thumbnail=thumb_tuple,
+                video_uploads=v_uploads,
             )
             steps = [("Drafting alt text…", _alt_step(app, [m.name for m in campaign.images]))] if images else []
             steps.append(("Generating drafts…", _fill_step(app, accounts, viewer.user)))
@@ -2188,7 +2776,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         steps: list[tuple[str, JobFn]] = []
         blocked: list[str] = []
         location = f"/c/{slug}"
-        uploads, files, links = split_uploads(form)
+        uploads, files, links, v_uploads = split_uploads(form)
         sources, source_error = self._read_campaign_sources(slug, files, links) if files or links else ([], None)
 
         with app.lock:
@@ -2196,7 +2784,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 campaign = Campaign.load_slug(slug, app.campaigns_dir)
             except FileNotFoundError:
                 return self._send_html(render_message(app, viewer, "Campaign not found."), 404)
-            edits = unsaved_edits(form)
+            edits = unsaved_edits(form, campaign)
             if campaign.busy:
                 kept_note = " Your edits are kept below; save again then." if edits else ""
                 return self._send_campaign(
@@ -2208,7 +2796,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
 
             retry_id = action.split(":", 1)[1] if action.startswith("retry:") else None
-            publishing = action == "approve" or retry_id is not None
+            broadcast_id = action.split(":", 1)[1] if action.startswith("broadcast:") else None
+            publishing = action == "approve" or retry_id is not None or broadcast_id is not None
             if publishing and not viewer.can_publish:
                 return self._send_campaign(campaign, viewer, [("error", "Only approvers can publish.")], 403)
             if publishing and form.get("version") != campaign_version(campaign):
@@ -2222,6 +2811,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 item = campaign.items.get(retry_id)
                 if item is None or not item.enabled or item.published:
                     return self._send_campaign(campaign, viewer, [("error", "Nothing to retry for that channel.")], 400)
+            if broadcast_id is not None:
+                bitem = campaign.items.get(broadcast_id)
+                bacc = app.cfg.accounts.get(broadcast_id)
+                if bitem is None or not bitem.enabled or bitem.published or bitem.platform != "galaxy_notification":
+                    return self._send_campaign(
+                        campaign, viewer, [("error", "Nothing to broadcast for that channel.")], 400
+                    )
+                if not has_galaxy_admin_credentials(bacc):
+                    return self._send_campaign(
+                        campaign,
+                        viewer,
+                        [("error", "Set GALAXY_ADMIN_API_KEY in .env to publish broadcasts directly (or copy the JSON/curl payload).")],
+                        400,
+                    )
             conflicts = edit_conflicts(campaign, form, edits)
             if conflicts:
                 return self._send_campaign(
@@ -2243,7 +2846,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     notes.append(("error", str(exc)))
             if added:
+                if (campaign.video_url or v_uploads) and not campaign.video_thumbnail:
+                    campaign.video_thumbnail = added[0]
+                    attach_video_thumbnail_to_socials(campaign)
+                    for item in campaign.items.values():
+                        sync_hub_video(campaign, item)
                 campaign.log(user, "uploaded", ", ".join(added))
+            added_vassets: list[str] = []
+            for vname, vdata in v_uploads:
+                try:
+                    va = add_video_asset(campaign, vname, vdata, user, app.campaigns_dir)
+                    added_vassets.append(va.name)
+                except ValueError as exc:
+                    notes.append(("error", str(exc)))
+            if added_vassets:
+                for item in campaign.items.values():
+                    sync_hub_video(campaign, item)
+                campaign.log(user, "added video asset", ", ".join(added_vassets))
             room = source_room(campaign, len(files), len(links), sum(len(s.text) for s in sources))
             if source_error or (sources and room):
                 again = " Attach the files again." if files else ""
@@ -2251,7 +2870,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             else:
                 for src in sources:
                     campaign.log(user, "added source", add_source(campaign, src, user, app.campaigns_dir).label)
-            dirty = dirty or bool(added) or bool(sources and not (source_error or room))
+            dirty = dirty or bool(added) or bool(added_vassets) or bool(sources and not (source_error or room))
 
             if action == "chat":
                 message = form.get("chat_message").strip()
@@ -2282,6 +2901,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     campaign.log(user, "removed image", name)
                     dirty = True
                 location += "#files"
+            elif action.startswith("rmvid:"):
+                name = action.split(":", 1)[1]
+                problem = remove_video_asset(campaign, name, app.campaigns_dir)
+                if problem:
+                    notes.append(("error", problem))
+                else:
+                    campaign.log(user, "removed video asset", name)
+                    dirty = True
+                location += "#video"
             elif action.startswith("rmsrc:"):
                 src = remove_source(campaign, action.split(":", 1)[1], app.campaigns_dir)
                 if src is None:
@@ -2307,10 +2935,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     location = "/"
                     notes.append(("info", f"Archived “{_title(campaign)}”. Find it under “Show archived”."))
             elif action == "approve":
-                blocked = approval_problems(campaign)
+                non_bcast = _pending(campaign, include_broadcast=False)
+                blocked = approval_problems(campaign, include_broadcast=not bool(non_bcast))
+                if not non_bcast and not blocked:
+                    blocked = ["Broadcast notifications must be published via the Publish broadcast button on the card"]
                 if not blocked:
                     console.print(f"[green]{escape(user)}[/green] approved {slug}")
                     steps.append(("Publishing…", _publish_step(app, user)))
+            elif broadcast_id is not None:
+                blocked = item_problems(campaign, broadcast_id)
+                if not blocked:
+                    console.print(f"[green]{escape(user)}[/green] broadcasting {slug} {broadcast_id}")
+                    steps.append(("Publishing…", _publish_step(app, user, only=[broadcast_id])))
+                location += f"#{broadcast_id}"
             elif retry_id is not None:
                 blocked = item_problems(campaign, retry_id)
                 if not blocked:
@@ -2351,6 +2988,7 @@ def serve(
     port: int = 8787,
     mock_llm: bool = False,
     campaigns_dir: Path = CAMPAIGNS_DIR,
+    allow_unconfigured_oauth: bool = False,
 ) -> int:
     try:
         users = auth.load_users()
@@ -2379,14 +3017,17 @@ def serve(
             if public
             else "<OUTREACH_PUBLIC_URL>/auth/callback (e.g. https://garage-max.tailf1b947.ts.net/auth/callback)"
         )
-        console.print(
-            f"[red]Sign in with GitHub is not configured. Missing in .env: {', '.join(missing)}[/red]\n"
+        setup_msg = (
+            f"Sign in with GitHub is not configured. Missing in .env: {', '.join(missing)}\n"
             "1. Create a GitHub OAuth app: https://github.com/settings/applications/new\n"
             f"   Authorization callback URL: {callback}\n"
             "2. Put GITHUB_OAUTH_CLIENT_ID, GITHUB_OAUTH_CLIENT_SECRET and OUTREACH_PUBLIC_URL in .env\n"
-            "3. Expose the dashboard on your tailnet: tailscale serve --bg 8787"
+            "3. Expose the dashboard on Tailscale Funnel: tailscale funnel --bg --https=443 http://127.0.0.1:8788"
         )
-        return 1
+        if not allow_unconfigured_oauth or not public:
+            console.print(f"[red]{escape(setup_msg)}[/red]")
+            return 1
+        console.print(f"[yellow]{escape(setup_msg)}[/yellow]")
 
     warning = secrets_file_warning(ENV_FILE)
     if warning:

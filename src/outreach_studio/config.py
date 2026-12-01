@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 class AccountConfig(BaseModel):
     id: str
-    platform: Literal["twitter", "linkedin", "galaxy_social", "galaxy_hub"]
+    platform: Literal["twitter", "linkedin", "galaxy_social", "galaxy_hub", "galaxy_notification"]
     name: str
     env_prefix: str
     enabled: bool = True
@@ -28,6 +28,8 @@ class AccountConfig(BaseModel):
         """Where it posts (a column of the dashboard's channel grid)."""
         if self.platform == "galaxy_hub":
             return "Hub news"
+        if self.platform == "galaxy_notification":
+            return "Galaxy broadcast"
         if self.platform in ("twitter", "linkedin"):
             return {"twitter": "X", "linkedin": "LinkedIn"}[self.platform]
         kind = self.media[0].split("-", 1)[0] if self.media else ""
@@ -64,11 +66,23 @@ class AccountConfig(BaseModel):
             }
         return None
 
+    def get_galaxy_notification_credentials(self) -> dict[str, str] | None:
+        if self.platform != "galaxy_notification":
+            return None
+        p = self.env_prefix
+        api_key = (os.getenv(f"{p}_ADMIN_API_KEY") or os.getenv("GALAXY_ADMIN_API_KEY") or "").strip()
+        url = (os.getenv(f"{p}_ADMIN_URL") or os.getenv("GALAXY_ADMIN_URL") or "https://usegalaxy.org").strip().rstrip("/")
+        if api_key:
+            return {"admin_url": url, "admin_api_key": api_key}
+        return None
+
     def has_credentials(self) -> bool:
         if self.platform == "twitter":
             return self.get_twitter_credentials() is not None
         if self.platform == "linkedin":
             return self.get_linkedin_credentials() is not None
+        if self.platform == "galaxy_notification":
+            return self.get_galaxy_notification_credentials() is not None
         return False
 
 

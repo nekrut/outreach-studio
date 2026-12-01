@@ -47,6 +47,9 @@ class FormGrab(HTMLParser):
         self.readonly: dict[str, bool] = {}
         self._in_form = False
         self._textarea: str | None = None
+        self._select: str | None = None
+        self._select_val: str | None = None
+        self._select_first: str | None = None
         self._buf = ""
 
     def handle_starttag(self, tag, attrs):
@@ -63,6 +66,14 @@ class FormGrab(HTMLParser):
             self.fields.append((name, a.get("value") or "on"))
         elif tag == "input" and name and a.get("type") == "file":
             self.file_inputs.append(name)
+        elif tag == "select" and name and "disabled" not in a:
+            self._select, self._select_val, self._select_first = name, None, None
+        elif tag == "option" and self._select is not None:
+            val = a.get("value") or ""
+            if self._select_first is None:
+                self._select_first = val
+            if "selected" in a:
+                self._select_val = val
         elif tag == "textarea" and name:
             self._textarea, self._buf = name, ""
             self.readonly[name] = "readonly" in a
@@ -72,6 +83,10 @@ class FormGrab(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "form":
             self._in_form = False
+        elif tag == "select" and self._select is not None:
+            chosen = self._select_val if self._select_val is not None else (self._select_first or "")
+            self.fields.append((self._select, chosen))
+            self._select = None
         elif tag == "textarea" and self._textarea:
             # browsers drop the newline right after <textarea>
             self.fields.append((self._textarea, self._buf.removeprefix("\n")))
@@ -278,6 +293,10 @@ def test_login_page_and_security_headers(studio) -> None:
         assert part in csp
     assert r.headers["x-frame-options"] == "DENY"
     assert r.headers["cache-control"] == "no-store"
+    # HEAD requests (e.g. curl -I health checks) work cleanly on / and /login
+    assert c.head("/").status_code == 303
+    h_login = c.head("/login")
+    assert h_login.status_code == 200 and h_login.content == b""
     # the old password form is gone
     assert c.post("/login", data={"username": "nekrut", "password": "x"}).headers["location"] == "/login"
 
@@ -427,6 +446,44 @@ def test_removed_user_logged_out_and_role_changes_apply(studio) -> None:
     assert editor.get("/").headers["location"] == "/login"  # the old session is gone for good
 
 
+def test_session_persists_across_dashboard_restart_and_manual_users_json_edit(studio) -> None:
+    client = studio.login("code-editor")
+    first_page = client.get("/")
+    assert first_page.status_code == 200 and "Signed in as <b>editor1</b>" in first_page.text
+    csrf = csrf_of(first_page.text)
+
+    # Simulate full app restart by instantiating a brand new DashboardApp + DashboardServer
+    new_app = web.DashboardApp(studio.app.cfg, campaigns_dir=studio.cdir, mock_llm=True, public_url=PUBLIC_URL)
+    new_server = web.DashboardServer(("127.0.0.1", 0), new_app)
+    thread = threading.Thread(target=new_server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        restarted = httpx.Client(
+            base_url=f"http://127.0.0.1:{new_server.server_address[1]}",
+            cookies=client.cookies,
+            follow_redirects=False,
+            timeout=10,
+        )
+        try:
+            after_restart = restarted.get("/")
+            assert after_restart.status_code == 200 and "Signed in as <b>editor1</b>" in after_restart.text
+            assert csrf_of(after_restart.text) == csrf  # exact CSRF token preserved too
+
+            # Direct manual edit of users.json removing editor1 also invalidates session immediately
+            users = auth.load_users()
+            del users["editor1"]
+            auth.save_users(users)
+            r = restarted.get("/")
+            assert r.status_code == 303 and r.headers["location"] == "/login"
+            assert new_app.sessions.get(client.cookies.get("outreach_session")) is None
+        finally:
+            restarted.close()
+    finally:
+        new_app.stop()
+        new_server.shutdown()
+        new_server.server_close()
+
+
 # ---------------------------------------------------------------------------
 # Campaigns
 # ---------------------------------------------------------------------------
@@ -478,7 +535,7 @@ def test_channel_grid_puts_who_in_rows_and_where_in_columns() -> None:
     grid = web._channel_grid(StudioConfig.load(REPO / "accounts.yaml"), None)
     rows = re.findall(r'<tr><th scope="row">([^<]+)</th>(.*?)</tr>', grid)
     head = re.findall(r'<th scope="col">([^<]+)</th>', grid)
-    assert head == ["Hub news", "LinkedIn", "Bluesky", "Mastodon", "Matrix"]
+    assert head == ["Hub news", "LinkedIn", "Bluesky", "Mastodon", "Matrix", "Galaxy broadcast"]
     assert [r[0] for r in rows] == [
         "Galaxy Project", "Anton Nekrutenko", "BRC Analytics", "Galaxy Europe (Freiburg)", "Vertebrate Genomes Project"
     ]
@@ -1493,3 +1550,162 @@ def test_job_warnings_land_in_the_campaign_chat_and_slack(studio) -> None:
     assert done.chat[-1].role == "system" and done.chat[-1].text.startswith("Gemini stopped early")
     assert done.history[-1].action == "warning"
     assert wait_for(lambda: [s for s in studio.slack if s.startswith(":memo: Drafts ready\n:warning: Gemini stopped")])
+
+
+def test_dashboard_video_card_and_assets_workflow(studio) -> None:
+    mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 24
+    srt = b"1\n00:00:00,000 --> 00:00:02,000\nSam: Welcome to Galaxy Studio Set A.\n"
+    editor = studio.login("code-editor")
+    csrf = csrf_of(editor.get("/").text)
+
+    r = editor.post(
+        "/new",
+        data={
+            "csrf": csrf,
+            "prompt": "This Galactic Life Episode 1 cartoon launch",
+            "url": "https://galaxyproject.org/agents/",
+            "video_url": "https://youtu.be/2xEFtTS3DSk",
+            "video_title": "Ep 1: Sam & Bam",
+            "video_series_url": "/this-galactic-life/",
+            "authors": "nekrut",
+            "accounts": ["galaxy_hub", "linkedin_1"],
+        },
+        files=[
+            ("file:files", ("thumb.png", png_bytes(), "image/png")),
+            ("file:files", ("ep1.srt", srt, "application/x-subrip")),
+            ("file:files", ("clip.mp4", mp4, "video/mp4")),
+        ],
+    )
+    assert r.status_code == 303
+    slug = r.headers["location"].rsplit("/", 1)[1]
+    camp = studio.wait_idle(slug)
+    assert camp.video_url == "https://youtu.be/2xEFtTS3DSk"
+    assert camp.video_thumbnail == "thumb.png"
+    assert {a.name for a in camp.video_assets} == {"ep1.srt", "clip.mp4"}
+    assert 'src="https://www.youtube-nocookie.com/embed/2xEFtTS3DSk"' in camp.items["galaxy_hub"].content
+
+    page = studio.page(editor, slug)
+    assert 'class="video-preview-card"' in page
+    assert "https://www.youtube-nocookie.com/embed/2xEFtTS3DSk" in page
+    assert "/this-galactic-life/" in page
+
+    # Download and remove video asset
+    dl = editor.get(f"/c/{slug}/video/ep1.srt")
+    assert dl.status_code == 200 and b"Galaxy Studio Set A" in dl.content
+    assert "attachment" in dl.headers["content-disposition"]
+
+    # Update video_url and remove clip.mp4
+    r = studio.submit(editor, slug, "save", page, set={"video_url": "https://youtu.be/l2DSGWFEzyM"})
+    assert r.status_code == 303
+    updated = studio.load(slug)
+    assert 'src="https://www.youtube-nocookie.com/embed/l2DSGWFEzyM"' in updated.items["galaxy_hub"].content
+
+    assert studio.submit(editor, slug, "rmvid:clip.mp4").status_code == 303
+    assert [a.name for a in studio.load(slug).video_assets] == ["ep1.srt"]
+
+
+def test_dashboard_galaxy_notification_card_and_approver_gated_publish(studio, monkeypatch) -> None:
+    from outreach_studio.config import AccountConfig
+
+    studio.app.cfg.accounts["galaxy_notification"] = AccountConfig(
+        id="galaxy_notification",
+        platform="galaxy_notification",
+        group="Galaxy Project",
+        name="Galaxy Broadcast Notification",
+        env_prefix="GALAXY",
+        enabled=True,
+        preselect=False,
+        max_length=280,
+        auto_merge=False,
+        persona="Short non-fatiguing Galaxy broadcast.",
+    )
+    broadcasts = []
+    monkeypatch.setattr(
+        campaign_mod,
+        "publish_to_galaxy_notification",
+        lambda acc, content, dry_run=False: (
+            broadcasts.append((acc.id, json.loads(content)))
+            or PublishResult(
+                account_id=acc.id,
+                account_name=acc.name,
+                platform="galaxy_notification",
+                success=True,
+                post_id="bcast-1",
+                url="https://usegalaxy.org/admin/notifications",
+                content=content,
+            )
+        ),
+    )
+
+    editor = studio.login("code-editor")
+    approver = studio.login("code-approver")
+    camp = studio.make("linkedin_1,galaxy_notification")
+
+    # Card renders preview, JSON export, curl command, and structured fields
+    ed_page = studio.page(editor, camp.slug)
+    assert "/api/notifications/broadcast" in ed_page
+    assert "Copy JSON payload" in ed_page and "Copy curl" in ed_page
+    assert 'name="notif_subject:galaxy_notification"' in ed_page
+    assert "broadcast:galaxy_notification" not in grab(ed_page).buttons
+
+    # Editor can edit subject, message, variant, expiration_hours, and action_links
+    r = studio.submit(
+        editor,
+        camp.slug,
+        "save",
+        ed_page,
+        set={
+            "notif_subject:galaxy_notification": "Try Galaxy Agents Today",
+            "notif_message:galaxy_notification": "Inspect reproducible agent runs directly on UseGalaxy.",
+            "notif_variant:galaxy_notification": "warning",
+            "notif_exp:galaxy_notification": "72",
+            "notif_label1:galaxy_notification": "Open Galaxy Agents",
+            "notif_url1:galaxy_notification": "https://galaxyproject.org/agents/",
+        },
+    )
+    assert r.status_code == 303
+    saved_notif = json.loads(studio.load(camp.slug).items["galaxy_notification"].content)
+    assert saved_notif["subject"] == "Try Galaxy Agents Today"
+    assert saved_notif["variant"] == "warning" and saved_notif["expiration_hours"] == 72
+    assert saved_notif["action_links"] == [{"action_name": "Open Galaxy Agents", "link": "https://galaxyproject.org/agents/"}]
+
+    # Editor POSTing broadcast action directly is rejected with 403
+    r = studio.submit(editor, camp.slug, "broadcast:galaxy_notification")
+    assert r.status_code == 403 and "Only approvers can publish" in r.text
+
+    # Approver without GALAXY_ADMIN_API_KEY: gated button disabled, direct POST rejected with 400
+    ap_page = studio.page(approver, camp.slug)
+    assert "Set <code>GALAXY_ADMIN_API_KEY</code>" in ap_page
+    assert "broadcast:galaxy_notification" not in grab(ap_page).buttons
+    r = studio.submit(approver, camp.slug, "broadcast:galaxy_notification", ap_page)
+    assert r.status_code == 400 and "GALAXY_ADMIN_API_KEY" in r.text
+
+    # Bulk `approve` publishes linkedin_1 and NEVER auto-publishes galaxy_notification, even when key IS set
+    monkeypatch.setenv("GALAXY_ADMIN_API_KEY", "gxy-admin-key")
+    ap_page = studio.page(approver, camp.slug)
+    assert grab(ap_page).buttons.get("broadcast:galaxy_notification") is True
+    r = studio.submit(approver, camp.slug, "approve", ap_page)
+    assert r.status_code == 303
+    after_bulk = studio.wait_idle(camp.slug)
+    assert after_bulk.items["linkedin_1"].published
+    assert not after_bulk.items["galaxy_notification"].published
+    assert broadcasts == []
+
+    # Approver clicks gated `broadcast:galaxy_notification` button -> publishes broadcast!
+    ap_page2 = studio.page(approver, camp.slug)
+    r = studio.submit(approver, camp.slug, "broadcast:galaxy_notification", ap_page2)
+    assert r.status_code == 303
+    done = studio.wait_idle(camp.slug)
+    assert done.items["galaxy_notification"].published and done.status == "published"
+    assert len(broadcasts) == 1 and broadcasts[0][1]["subject"] == "Try Galaxy Agents Today"
+
+
+def test_serve_allow_unconfigured_oauth_starts_cleanly(cfg, tmp_path, monkeypatch) -> None:
+    cdir = tmp_path / "campaigns"
+    auth.add_user("nekrut", "approver")
+    monkeypatch.setenv("OUTREACH_PUBLIC_URL", "https://garage-max.tailf1b947.ts.net")
+    # Default strict mode refuses when GITHUB_OAUTH_CLIENT_ID/SECRET are missing
+    assert web.serve(cfg, port=0, campaigns_dir=cdir) == 1
+    # --allow-unconfigured-oauth starts cleanly (login page serves 200, /auth/github serves 503 setup banner)
+    monkeypatch.setattr(web.DashboardServer, "serve_forever", lambda self, poll_interval=0.5: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert web.serve(cfg, port=0, campaigns_dir=cdir, allow_unconfigured_oauth=True) == 0

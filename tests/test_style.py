@@ -492,3 +492,70 @@ def test_agy_warns_when_the_pipeline_stops_before_the_style_editor(writing_repo,
     with generator.progress_to(lambda stage: None, warn=warnings.append):
         assert generator._call_agy("S", "U", None) == '{"twitter_2": "Final."}'
     assert warnings == []
+
+
+def test_style_and_lint_drafts_for_galaxy_notification_and_hub_video_embed(writing_repo, tmp_path) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    from outreach_studio.publishers.galaxy_hub import apply_hub_video_embed
+
+    # 1) Hub article with responsive YouTube nocookie embed (contains CSS semicolons inside style="...") stays clean
+    hub = "---\ntitle: This Galactic Life\ntease: Sam and Bam explain agents\ntags: [ai]\n---\n\nWatch Episode 1."
+    embedded = apply_hub_video_embed(
+        hub,
+        video_url="https://youtu.be/dQw4w9WgXcQ",
+        title="Episode 1",
+        series_url="/this-galactic-life/",
+    )
+    assert 'src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"' in embedded
+    assert style.lint(embedded) == []
+
+    # 2) Notification JSON prose extraction: catches banned words / semicolons inside subject/message, ignores JSON syntax
+    bad_notif = json.dumps(
+        {
+            "source": "galaxy_outreach",
+            "variant": "info",
+            "expiration_hours": 48,
+            "subject": "We delve into agents",
+            "message": "Run workflows; inspect full provenance.",
+            "action_links": [{"action_name": "Try Agents", "link": "https://galaxyproject.org/agents/"}],
+        }
+    )
+    probs = style.lint(bad_notif)
+    assert any("delve" in p for p in probs) and any("semicolon" in p for p in probs)
+
+    clean_notif = json.dumps(
+        {
+            "source": "galaxy_outreach",
+            "variant": "info",
+            "expiration_hours": 48,
+            "subject": "Verifiable Agentic Science on Public Galaxy",
+            "message": "Run auditable AI workflows on UseGalaxy with full dataset provenance.",
+            "action_links": [{"action_name": "Explore Galaxy Agents", "link": "https://galaxyproject.org/agents/"}],
+        }
+    )
+    assert style.lint(clean_notif) == []
+
+    # 3) agy lint_drafts.py checks notification length budgets and action_links alongside style rules
+    ws = tmp_path / "ws"
+    (ws / "tools").mkdir(parents=True)
+    shutil.copyfile(generator.AGY_AGENTS_DIR / "lint_drafts.py", ws / "tools/lint_drafts.py")
+    shutil.copyfile(style.__file__, ws / "tools/style.py")
+    shutil.copytree(writing_repo, ws / "writing")
+
+    over_notif = {
+        "galaxy_notification": {
+            "subject": "S" * 85,
+            "message": "M" * 290,
+            "action_links": [],
+        }
+    }
+    (ws / "bad.json").write_text(json.dumps(over_notif))
+    out = subprocess.run([sys.executable, "tools/lint_drafts.py", "bad.json"], cwd=ws, capture_output=True, text=True).stdout
+    assert "max 80" in out and "max 280" in out and "1-2 action_links" in out
+
+    (ws / "good.json").write_text(json.dumps({"galaxy_notification": clean_notif}))
+    out = subprocess.run([sys.executable, "tools/lint_drafts.py", "good.json"], cwd=ws, capture_output=True, text=True).stdout
+    assert "galaxy_notification: clean" in out and "All drafts are clean." in out

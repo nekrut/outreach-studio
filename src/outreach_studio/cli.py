@@ -33,6 +33,10 @@ from outreach_studio.config import StudioConfig  # noqa: E402
 from outreach_studio.generator import LLMError, progress_to, reads_scanned_pdfs  # noqa: E402
 from outreach_studio.publishers import PublishResult  # noqa: E402
 from outreach_studio.publishers.galaxy_hub import hub_author_problems, verify_galaxy_hub_account  # noqa: E402
+from outreach_studio.publishers.galaxy_notification import (  # noqa: E402
+    has_galaxy_admin_credentials,
+    verify_galaxy_notification_account,
+)
 from outreach_studio.publishers.galaxy_social import verify_galaxy_social_account  # noqa: E402
 from outreach_studio.publishers.linkedin import (  # noqa: E402
     build_linkedin_oauth_url,
@@ -112,6 +116,9 @@ def cmd_draft(args: argparse.Namespace) -> int:
             created_by=getpass.getuser(),
             authors=authors or None,
             sources=sources,
+            video_url=args.video_url,
+            video_title=args.video_title or "",
+            video_series_url=args.video_series_url or "",
         )
     for item in campaign.items.values():
         if not item.enabled:
@@ -141,7 +148,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
         # A copy made by the last `outreach draft`; the campaign's own file has any later (dashboard) edits
         campaign = Campaign.load_slug(campaign.slug, campaigns_dir)
     console.print(f"Campaign [bold]{escape(campaign.slug)}[/bold]: {escape(' '.join(campaign.prompt.split())[:100])}")
-    problems = approval_problems(campaign)
+    problems = approval_problems(campaign, include_broadcast=args.dry_run or args.broadcast)
     if problems:
         console.print(f"[red]Campaign '{campaign.slug}' can't be approved yet:[/red]")
         for p in problems:
@@ -152,12 +159,27 @@ def cmd_approve(args: argparse.Namespace) -> int:
     campaign.save(campaigns_dir)
     try:
         results = publish_campaign(
-            campaign, cfg, dry_run=args.dry_run, approved_by=getpass.getuser(), campaigns_dir=campaigns_dir
+            campaign,
+            cfg,
+            dry_run=args.dry_run,
+            approved_by=getpass.getuser(),
+            campaigns_dir=campaigns_dir,
+            include_broadcast=args.broadcast,
         )
     finally:
         campaign.busy = None
         campaign.save(campaigns_dir)
     _print_results(results)
+    skipped_bcast = [
+        i.account_id
+        for i in campaign.items.values()
+        if i.enabled and not i.published and i.platform == "galaxy_notification" and not args.dry_run and not args.broadcast
+    ]
+    if skipped_bcast:
+        console.print(
+            f"[yellow]Skipped broadcast channel(s) {', '.join(skipped_bcast)}:[/yellow] "
+            "Galaxy broadcasts are never auto-published; publish from the dashboard card, export JSON/curl, or pass --broadcast."
+        )
     if args.markdown_out:
         Path(args.markdown_out).write_text(format_markdown_report(results), encoding="utf-8")
     failures = [r for r in results if not r.success]
@@ -168,7 +190,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from outreach_studio import web
 
     cfg = StudioConfig.load(args.config)
-    return web.serve(cfg, host=args.host, port=args.port, mock_llm=args.mock_llm)
+    return web.serve(
+        cfg,
+        host=args.host,
+        port=args.port,
+        mock_llm=args.mock_llm,
+        allow_unconfigured_oauth=args.allow_unconfigured_oauth,
+    )
 
 
 def cmd_user_add(args: argparse.Namespace) -> int:
@@ -244,6 +272,11 @@ def cmd_auth_check(args: argparse.Namespace) -> int:
             ok, msg = verify_galaxy_social_account(acc)
         elif acc.platform == "galaxy_hub":
             ok, msg = verify_galaxy_hub_account(acc)
+        elif acc.platform == "galaxy_notification":
+            ok, msg = verify_galaxy_notification_account(acc)
+            if not ok and not has_galaxy_admin_credentials(acc):
+                table.add_row(acc.id, acc.platform, acc.env_prefix, "[yellow]EXPORT ONLY[/yellow]", escape(msg))
+                continue
         else:
             ok, msg = verify_linkedin_account(acc)
             expiry = linkedin_token_expiry(acc)
@@ -363,12 +396,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         help="File (PDF, .docx, .txt, .md) or web page the AI reads for details; repeatable, never published",
     )
+    p_draft.add_argument("--video-url", default=None, help="Optional YouTube or video URL to embed/link")
+    p_draft.add_argument("--video-title", default=None, help="Optional video episode title or caption")
+    p_draft.add_argument(
+        "--video-series-url",
+        default=None,
+        help="Optional video series page URL (e.g. /this-galactic-life/)",
+    )
     p_draft.add_argument("--mock-llm", action="store_true", help="Use deterministic template generator")
     p_draft.set_defaults(func=cmd_draft)
 
     p_approve = sub.add_parser("approve", help="Approve and publish the current drafted campaign to all channels")
     p_approve.add_argument("--campaign-file", default=None, help="Path to campaign JSON (default: campaigns/current.json)")
     p_approve.add_argument("--dry-run", action="store_true", help="Test publishing without sending to live APIs")
+    p_approve.add_argument(
+        "--broadcast",
+        action="store_true",
+        help="Also publish galaxy_notification to /api/notifications/broadcast (skipped by default)",
+    )
     p_approve.add_argument("--markdown-out", default=None, help="Write Markdown publication report to file")
     p_approve.set_defaults(func=cmd_approve)
 
@@ -376,6 +421,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1; expose via tailscale serve)")
     p_serve.add_argument("--port", type=int, default=8787, help="Port to listen on (default: 8787)")
     p_serve.add_argument("--mock-llm", action="store_true", help="Use deterministic template generator")
+    p_serve.add_argument(
+        "--allow-unconfigured-oauth",
+        action="store_true",
+        help="Start the dashboard even when GITHUB_OAUTH_CLIENT_ID/SECRET are not set yet (shows 503 setup note on /auth/github)",
+    )
     p_serve.set_defaults(func=cmd_serve)
 
     p_uadd = sub.add_parser("user-add", help="Allowlist a GitHub handle for the dashboard (or change its role)")

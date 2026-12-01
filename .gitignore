@@ -8,6 +8,8 @@ build/
 *.egg-info/
 .pytest_cache/
 users.json
+sessions.db
+sessions.db-*
 .ruff_cache/
 .env.*
 !.env.example

@@ -7,6 +7,7 @@ Both re-read the repo on each call, so a `git pull` there takes effect without r
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -80,7 +81,22 @@ def _linter() -> ModuleType | None:
 
 
 def to_prose(text: str) -> str:
-    """Markdown post or Hub article -> plain sentences for the linter (it expects LaTeX or plain text)."""
+    """Markdown post, Hub article, or Galaxy notification JSON -> plain sentences for the linter."""
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            nested = obj.get("content") if isinstance(obj.get("content"), dict) else {}
+            subj = str(nested.get("subject") if "subject" in nested else obj.get("subject") or "").strip()
+            msg = str(nested.get("message") if "message" in nested else obj.get("message") or "").strip()
+            if subj or msg:
+                parts_list = [f"{subj.rstrip('.')}." for subj in ([subj] if subj else [])]
+                if msg:
+                    parts_list.append(msg)
+                text = "\n\n".join(parts_list)
     if text.startswith("---\n"):
         parts = text.split("---\n", 2)
         if len(parts) == 3:

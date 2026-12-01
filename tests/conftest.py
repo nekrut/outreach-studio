@@ -22,6 +22,8 @@ _SECRET_PREFIXES = (
     "LINKEDIN_",
     "GALAXY_HUB_",
     "GALAXY_SOCIAL_",
+    "GALAXY_ADMIN_",
+    "GALAXY_API_",
     "GITHUB_OAUTH_",
     "SLACK_",
     "OUTREACH_",
@@ -39,6 +41,7 @@ def isolated_env(tmp_path, monkeypatch):
         if name.startswith(_SECRET_PREFIXES) or name in _SECRET_NAMES:
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OUTREACH_USERS_FILE", str(tmp_path / "users.json"))
+    monkeypatch.setenv("OUTREACH_SESSIONS_FILE", str(tmp_path / "sessions.db"))
     # Tests never read the author's real writing repo; style tests build their own
     monkeypatch.setenv("OUTREACH_STYLE_PATH", str(tmp_path / "no-writing-repo"))
     # ...nor agy's private HOME, where a real Google sign-in may live

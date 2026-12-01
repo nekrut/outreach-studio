@@ -3,9 +3,11 @@ from __future__ import annotations
 import datetime as dt
 import difflib
 import functools
+import html
 import os
 import re
 import unicodedata
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -226,6 +228,156 @@ def unplaced_hub_images(content: str, names: list[str]) -> list[str]:
     return [n for n in names if not re.search(rf"\]\((\./)?{re.escape(n)}\)", content)]
 
 
+_YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+_VIDEO_BLOCK_RE = re.compile(
+    r"\n*<!-- outreach-video-start -->.*?<!-- outreach-video-end -->\n*",
+    flags=re.S,
+)
+THIS_GALACTIC_LIFE_PATH = "/this-galactic-life/"
+
+
+def youtube_video_id(url: str | None) -> str | None:
+    """Extract a YouTube video ID from watch, youtu.be, shorts, or embed/nocookie URLs."""
+    if not url:
+        return None
+    raw = url.strip()
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return None
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host == "m.youtube.com":
+        host = "youtube.com"
+    path = parsed.path.strip("/")
+    candidate = None
+    if host == "youtu.be":
+        candidate = path.split("/", 1)[0]
+    elif host in ("youtube.com", "youtube-nocookie.com"):
+        if path == "watch":
+            qs = urllib.parse.parse_qs(parsed.query)
+            candidate = (qs.get("v") or [None])[0]
+        else:
+            parts = path.split("/")
+            if len(parts) >= 2 and parts[0] in ("embed", "shorts", "v"):
+                candidate = parts[1]
+    if candidate and _YOUTUBE_ID_RE.fullmatch(candidate):
+        return candidate
+    return None
+
+
+def youtube_nocookie_embed_url(video_id: str) -> str:
+    return f"https://www.youtube-nocookie.com/embed/{video_id}"
+
+
+def render_hub_video_embed(
+    video_url: str | None = None,
+    title: str = "",
+    thumbnail: str | None = None,
+    series_url: str = "",
+    clip_name: str = "",
+    subtitle_name: str = "",
+) -> str:
+    """Render a responsive YouTube nocookie iframe or video card for Galaxy Hub news Markdown."""
+    clean_url = (video_url or "").strip()
+    clean_series = (series_url or "").strip()
+    label = " ".join(title.split()) or "Watch the video"
+    safe_title = html.escape(label, quote=True)
+    md_label = re.sub(r"[\[\]]", "", label)
+
+    vid = youtube_video_id(clean_url)
+    pieces: list[str] = []
+    if vid:
+        embed_url = youtube_nocookie_embed_url(vid)
+        pieces.append(
+            '<div class="video-embed" style="position: relative; padding-bottom: 56.25%; height: 0; '
+            'overflow: hidden; max-width: 100%; border-radius: 8px; margin: 1.5rem 0;">\n'
+            f'  <iframe src="{embed_url}" title="{safe_title}" '
+            'style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;" '
+            'allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" '
+            'referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>\n'
+            "</div>"
+        )
+    elif clip_name and not clean_url:
+        poster = f' poster="./{html.escape(thumbnail, quote=True)}"' if thumbnail else ""
+        track = (
+            f'\n  <track kind="captions" src="./{html.escape(subtitle_name, quote=True)}" srclang="en" label="English" default />'
+            if subtitle_name
+            else ""
+        )
+        pieces.append(
+            f'<video controls preload="metadata" style="width: 100%; max-width: 100%; border-radius: 8px; margin: 1.5rem 0;"{poster}>\n'
+            f'  <source src="./{html.escape(clip_name, quote=True)}" type="video/mp4" />{track}\n'
+            "</video>"
+        )
+    elif clean_url:
+        if thumbnail:
+            pieces.append(f"[![{md_label}](./{thumbnail})]({clean_url})")
+        pieces.append(f"**Watch:** [{md_label}]({clean_url})")
+
+    target_series = clean_series or (THIS_GALACTIC_LIFE_PATH if "galactic-life" in clean_url.lower() else "")
+    if target_series and target_series != clean_url:
+        series_name = "This Galactic Life" if "galactic-life" in target_series.lower() else "the video series"
+        pieces.append(f"Watch more episodes on [{series_name}]({target_series}).")
+
+    if not pieces:
+        return ""
+    inner = "\n\n".join(pieces)
+    return f"<!-- outreach-video-start -->\n{inner}\n<!-- outreach-video-end -->"
+
+
+def strip_hub_video_embed(content: str) -> str:
+    if "<!-- outreach-video-start -->" not in content:
+        return content
+    cleaned = _VIDEO_BLOCK_RE.sub("\n\n", content)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def apply_hub_video_embed(
+    content: str,
+    video_url: str | None = None,
+    title: str = "",
+    thumbnail: str | None = None,
+    series_url: str = "",
+    clip_name: str = "",
+    subtitle_name: str = "",
+) -> str:
+    """Ensure a Hub article carries the current campaign video embed (or drop a stale auto-inserted block)."""
+    block = render_hub_video_embed(
+        video_url=video_url,
+        title=title,
+        thumbnail=thumbnail,
+        series_url=series_url,
+        clip_name=clip_name,
+        subtitle_name=subtitle_name,
+    )
+    if not block:
+        return strip_hub_video_embed(content)
+    if "<!-- outreach-video-start -->" in content:
+        return _VIDEO_BLOCK_RE.sub(f"\n\n{block}\n\n", content, count=1).strip()
+    vid = youtube_video_id(video_url)
+    if vid and youtube_nocookie_embed_url(vid) in content:
+        return content
+    if video_url and not vid and video_url in content and (not series_url or series_url in content):
+        return content
+    try:
+        meta, body = split_hub_frontmatter(content)
+    except ValueError:
+        return f"{content.rstrip()}\n\n{block}"
+    paragraphs = body.split("\n\n", 1)
+    if len(paragraphs) == 2 and paragraphs[0].strip():
+        new_body = f"{paragraphs[0].rstrip()}\n\n{block}\n\n{paragraphs[1].lstrip()}"
+    elif body.strip():
+        new_body = f"{body.rstrip()}\n\n{block}"
+    else:
+        new_body = block
+    if meta is None:
+        return new_body
+    prefix = content.split("---\n", 2)
+    return f"---\n{prefix[1]}---\n\n{new_body.strip()}"
+
+
 def _hub_slug(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:45].strip("-") or "update"
 
@@ -250,6 +402,7 @@ def publish_to_galaxy_hub(
     dry_run: bool = False,
     media: list[MediaFile] | None = None,
     authors: list[str] | None = None,
+    extra_files: list[tuple[str, Path]] | None = None,
 ) -> PublishResult:
     now = dt.datetime.now(dt.timezone.utc)
     date_str = now.strftime("%Y-%m-%d")
@@ -278,6 +431,9 @@ def publish_to_galaxy_hub(
         gh.create_branch(branch)
         for m in media or []:
             gh.put_file(f"{folder}/{m.name}", m.path.read_bytes(), f"Add image {m.name}", branch)
+        for asset_name, asset_path in extra_files or []:
+            if asset_path.is_file():
+                gh.put_file(f"{folder}/{asset_name}", asset_path.read_bytes(), f"Add asset {asset_name}", branch)
         gh.put_file(f"{folder}/index.md", full_md.encode("utf-8"), f"Add news post: {title}", branch)
         pr_number, pr_url = gh.open_pr(
             title=f"News: {title}",

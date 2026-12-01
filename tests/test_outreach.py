@@ -1483,17 +1483,54 @@ def test_users_file_legacy_and_invalid(tmp_path) -> None:
         auth.load_users()  # fail closed
 
 
-def test_session_store() -> None:
+def test_session_store(tmp_path, monkeypatch) -> None:
+    import sqlite3
+
     store = auth.SessionStore()
+    assert store.path.exists() and (store.path.stat().st_mode & 0o777) == 0o600
     s = store.create("Nekrut")
     assert s.user == "Nekrut" and s.token != s.csrf and len(s.csrf) >= 32
-    assert store.get(s.token) is s
+    assert store.get(s.token) == s
+    # (a) Session persists across reinstantiating SessionStore (simulating server restart)
+    reopened = auth.SessionStore()
+    assert reopened.get(s.token) == s
     assert store.get(None) is None and store.get("") is None and store.get("nope") is None
-    store.delete(s.token)
-    assert store.get(s.token) is None
+    reopened.delete(s.token)
+    assert store.get(s.token) is None and reopened.get(s.token) is None
+
+    # (b) Expired sessions are rejected and pruned from SQLite
     short = auth.SessionStore(ttl=-1)
     t = short.create("x")
+    with sqlite3.connect(short.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sessions WHERE token = ?", (t.token,)).fetchone()[0] == 1
     assert short.get(t.token) is None
+    with sqlite3.connect(short.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sessions WHERE token = ?", (t.token,)).fetchone()[0] == 0
+
+    # Creating a new session also prunes any stale expired rows left in SQLite
+    stale = short.create("stale_user")
+    fresh_store = auth.SessionStore(ttl=3600)
+    live = fresh_store.create("live_user")
+    with sqlite3.connect(fresh_store.path) as conn:
+        tokens = {r[0] for r in conn.execute("SELECT token FROM sessions").fetchall()}
+    assert tokens == {live.token} and stale.token not in tokens
+
+    # (c) Removing a user from users.json invalidates their session in SQLite
+    auth.add_user("tempuser", "editor")
+    u_sess = fresh_store.create("TempUser")
+    assert fresh_store.get(u_sess.token) == u_sess
+    assert auth.remove_user("tempuser") is True
+    assert fresh_store.get(u_sess.token) is None
+
+    # Default sessions_file() and OUTREACH_SESSIONS_FILE override
+    custom_db = tmp_path / "nested" / "custom-sessions.db"
+    monkeypatch.setenv("OUTREACH_SESSIONS_FILE", str(custom_db))
+    cstore = auth.SessionStore()
+    cs = cstore.create("alice")
+    assert custom_db.is_file() and (custom_db.stat().st_mode & 0o777) == 0o600
+    assert auth.SessionStore(path=custom_db).get(cs.token) == cs
+    monkeypatch.delenv("OUTREACH_SESSIONS_FILE")
+    assert auth.sessions_file() == REPO / "sessions.db"
 
 
 def test_oauth_state_single_use() -> None:
@@ -1501,11 +1538,13 @@ def test_oauth_state_single_use() -> None:
     state = store.create_oauth_state()
     other = store.create_oauth_state()
     assert state != other
-    assert store.consume_oauth_state(state)
+    # OAuth state also survives store reinstantiation before expiry
+    assert auth.SessionStore().consume_oauth_state(state)
     assert not store.consume_oauth_state(state)  # single use
     assert not store.consume_oauth_state("forged") and not store.consume_oauth_state(None)
-    store._states[other] = time.time() - 1  # expired
-    assert not store.consume_oauth_state(other)
+    expired_store = auth.SessionStore(state_ttl=-1)
+    expired = expired_store.create_oauth_state()
+    assert not expired_store.consume_oauth_state(expired)
 
 
 def test_oauth_settings_and_urls(monkeypatch) -> None:
@@ -1771,3 +1810,171 @@ def test_cli_auth_check(monkeypatch, capsys) -> None:
     assert "token expires" in out and "SLACK_WEBHOOK_URL not set" in out
     expiry.update(active=False, status="revoked")
     assert cli.main(["--config", config, "auth-check"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Video / Cartoon Card & Galaxy Broadcast Notification Extensions
+# ---------------------------------------------------------------------------
+
+
+def _mp4_bytes() -> bytes:
+    return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 32
+
+
+def test_youtube_id_and_hub_video_embeds(tmp_path, monkeypatch, cfg) -> None:
+    for url, expected in (
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&feature=youtu.be", "dQw4w9WgXcQ"),
+        ("https://youtu.be/2xEFtTS3DSk?si=abc", "2xEFtTS3DSk"),
+        ("https://www.youtube.com/shorts/AbCdEf_1234", "AbCdEf_1234"),
+        ("https://www.youtube-nocookie.com/embed/l2DSGWFEzyM", "l2DSGWFEzyM"),
+        ("https://galaxyproject.org/this-galactic-life/", None),
+        ("", None),
+    ):
+        assert hub_pub.youtube_video_id(url) == expected
+
+    cdir = tmp_path / "campaigns"
+    srt = b"1\n00:00:00,000 --> 00:00:03,000\nSam: Check the BAM header first.\n\n2\n00:00:03,500 --> 00:00:06,000\nBam: Reproducibility wins.\n"
+    camp = new_campaign(
+        "Episode 1 of This Galactic Life",
+        cfg.select_accounts("galaxy_hub,linkedin_1,linkedin_2"),
+        url="https://galaxyproject.org/agents/",
+        authors=["nekrut"],
+        campaigns_dir=cdir,
+        video_url="https://youtu.be/2xEFtTS3DSk",
+        video_title="Ep 1: Sam & Bam",
+        video_series_url="/this-galactic-life/",
+        video_thumbnail=("ep1-still.png", png_bytes()),
+        video_uploads=[("ep1.srt", srt), ("ep1-clip.mp4", _mp4_bytes())],
+    )
+    campaign_mod.fill_campaign(camp, cfg.select_accounts("galaxy_hub,linkedin_1,linkedin_2"), mock_llm=True, campaigns_dir=cdir)
+    camp.busy = None
+    camp.save(cdir)
+
+    hub_md = camp.items["galaxy_hub"].content
+    assert 'src="https://www.youtube-nocookie.com/embed/2xEFtTS3DSk"' in hub_md
+    assert 'title="Ep 1: Sam &amp; Bam"' in hub_md
+    assert "[This Galactic Life](/this-galactic-life/)" in hub_md
+
+    # Social drafts know about the YouTube URL and carry the video thumbnail attachment
+    assert "https://youtu.be/2xEFtTS3DSk" in camp.items["linkedin_1"].content
+    assert "https://youtu.be/2xEFtTS3DSk" in camp.items["linkedin_2"].content
+    assert camp.video_thumbnail == "ep1-still.png"
+    assert "ep1-still.png" in camp.items["linkedin_1"].images
+    assert "ep1-still.png" in camp.items["linkedin_2"].images
+
+    # Subtitle dialogue extracted for the LLM prompt
+    vinfo = campaign_mod.video_info(camp, cdir)
+    assert vinfo is not None and "Sam: Check the BAM header first." in vinfo.subtitles_text
+    assert "00:00:00" not in vinfo.subtitles_text
+    sys_prompt = generator._build_system_prompt([cfg.accounts["galaxy_hub"], cfg.accounts["linkedin_1"]], video=vinfo)
+    assert "<video_subtitles>" in sys_prompt and "Sam: Check the BAM header first." in sys_prompt
+
+    # Native MP4 fallback card when video_url is cleared
+    camp.video_url = None
+    campaign_mod.sync_hub_video(camp, camp.items["galaxy_hub"])
+    assert '<source src="./ep1-clip.mp4" type="video/mp4" />' in camp.items["galaxy_hub"].content
+    assert 'src="./ep1.srt"' in camp.items["galaxy_hub"].content
+
+
+def test_galaxy_notification_schema_export_auth_and_gated_publish(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    from outreach_studio.publishers import galaxy_notification as gn_pub
+
+    real_cfg = StudioConfig.load(REPO / "accounts.yaml")
+    acc = real_cfg.accounts["galaxy_notification"]
+    assert acc.platform == "galaxy_notification" and acc.enabled and not acc.preselect
+    # X / Twitter remains disabled in real accounts.yaml
+    assert not real_cfg.accounts["twitter_1"].enabled and not real_cfg.accounts["twitter_2"].enabled
+
+    # Generate mock campaign including galaxy_notification
+    cdir = tmp_path / "campaigns"
+    camp = create_campaign_draft(
+        "Verifiable Agentic Science on Public Galaxy",
+        [real_cfg.accounts["galaxy_hub"], acc],
+        url="https://galaxyproject.org/agents/",
+        authors=["nekrut"],
+        mock_llm=True,
+        campaigns_dir=cdir,
+    )
+    notif_item = camp.items["galaxy_notification"]
+    assert gn_pub.galaxy_notification_problems(notif_item.content) == []
+    assert item_length(notif_item) <= 280
+
+    # Verify exact `/api/notifications/broadcast` payload schema (ActionLink uses `action_name` + `link`, +48h default)
+    fixed_now = dt.datetime(2026, 12, 3, 15, 0, 0, tzinfo=dt.timezone.utc)
+    # Also verify `link_name` alias normalizes to `action_name`
+    raw_with_alias = {
+        "subject": "Agentic Science on Galaxy",
+        "message": "Try reproducible AI workflows on UseGalaxy.",
+        "variant": "info",
+        "expiration_hours": 48,
+        "action_links": [{"link_name": "Explore Agents", "link": "https://galaxyproject.org/agents/"}],
+    }
+    payload = gn_pub.build_broadcast_payload(raw_with_alias, now=fixed_now)
+    assert payload == {
+        "source": "galaxy_outreach",
+        "category": "broadcast",
+        "variant": "info",
+        "publication_time": "2026-12-03T15:00:00Z",
+        "expiration_time": "2026-12-05T15:00:00Z",
+        "content": {
+            "category": "broadcast",
+            "subject": "Agentic Science on Galaxy",
+            "message": "Try reproducible AI workflows on UseGalaxy.",
+            "action_links": [{"action_name": "Explore Agents", "link": "https://galaxyproject.org/agents/"}],
+        },
+    }
+    curl_cmd = gn_pub.export_broadcast_curl(raw_with_alias, now=fixed_now)
+    assert "https://usegalaxy.org/api/notifications/broadcast" in curl_cmd
+    assert "x-api-key: $GALAXY_ADMIN_API_KEY" in curl_cmd
+
+    # Dry-run never touches network even without GALAXY_ADMIN_API_KEY
+    dry = gn_pub.publish_to_galaxy_notification(acc, notif_item.content, dry_run=True)
+    assert dry.success and dry.dry_run and dry.url == "https://usegalaxy.org/api/notifications/broadcast"
+
+    # Without GALAXY_ADMIN_API_KEY: direct publish fails cleanly and auth-check reports missing key
+    ok, msg = gn_pub.verify_galaxy_notification_account(acc)
+    assert not ok and "Missing GALAXY_ADMIN_API_KEY" in msg
+    no_key_res = gn_pub.publish_to_galaxy_notification(acc, notif_item.content, dry_run=False)
+    assert not no_key_res.success and "Missing GALAXY_ADMIN_API_KEY" in (no_key_res.error or "")
+
+    # Bulk publish_campaign NEVER auto-publishes galaxy_notification even when GALAXY_ADMIN_API_KEY is set!
+    monkeypatch.setenv("GALAXY_ADMIN_URL", "https://galaxy.example.org")
+    monkeypatch.setenv("GALAXY_ADMIN_API_KEY", "gxy-admin-secret")
+    posted = []
+    monkeypatch.setattr(
+        campaign_mod,
+        "publish_to_galaxy_hub",
+        lambda a, content, dry_run=False, media=None, authors=None, extra_files=None: PublishResult(
+            account_id=a.id, account_name=a.name, platform=a.platform, success=True, url="https://github.com/pr/1", content=content
+        ),
+    )
+
+    def fake_post(url, **kwargs):
+        posted.append((url, kwargs))
+        return FakeResponse(200, {"total_notifications_sent": 1, "notification": {"id": "notif_abc123"}})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda url, **kw: FakeResponse(200, {"username": "nekrut", "is_admin": True}),
+    )
+    ok, msg = gn_pub.verify_galaxy_notification_account(acc)
+    assert ok and "nekrut" in msg
+
+    bulk_results = publish_campaign(camp, real_cfg, approved_by="nekrut", campaigns_dir=cdir)
+    assert [r.account_id for r in bulk_results] == ["galaxy_hub"]
+    assert posted == []  # broadcast was NOT sent during bulk approve!
+    assert camp.items["galaxy_hub"].published and not camp.items["galaxy_notification"].published
+    assert camp.status == "draft"
+
+    # Explicit gated publish (`only=["galaxy_notification"]`) sends the broadcast
+    bcast_results = publish_campaign(camp, real_cfg, approved_by="nekrut", campaigns_dir=cdir, only=["galaxy_notification"])
+    assert len(bcast_results) == 1 and bcast_results[0].success and bcast_results[0].post_id == "notif_abc123"
+    assert len(posted) == 1
+    assert posted[0][0] == "https://galaxy.example.org/api/notifications/broadcast"
+    assert posted[0][1]["headers"]["x-api-key"] == "gxy-admin-secret"
+    assert posted[0][1]["json"]["category"] == "broadcast"
+    assert camp.items["galaxy_notification"].published and camp.status == "published"

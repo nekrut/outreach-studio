@@ -3,6 +3,7 @@
 Prompt-driven outreach for the Galaxy Project. One prompt produces a Galaxy Hub news article plus a distinct post for each social channel. The team reviews the drafts on a web dashboard, edits them by hand or through a shared AI chat, adds images and source documents, and an approver publishes.
 
 - [How it works](#how-it-works)
+- [Team Quickstart](TEAM_QUICKSTART.md)
 - [Channels](#channels)
 - [Requirements](#requirements)
 - [Setup](#setup-garage-max)
@@ -44,6 +45,7 @@ Channels are defined in `accounts.yaml`:
 | `gs_mastodon_freiburg`, `gs_matrix_eu` | Galaxy Europe Mastodon (bawü.social), Matrix announcements room | galaxy-social PR |
 | `gs_bluesky_brc`, `gs_mastodon_brc` | BRC Analytics Bluesky, Mastodon | galaxy-social PR |
 | `gs_bluesky_vgp`, `gs_mastodon_vgp` | Vertebrate Genomes Project Bluesky, Mastodon | galaxy-social PR |
+| `galaxy_notification` | Galaxy in-app broadcast (`/api/notifications/broadcast`) | JSON/curl export + approver-gated API POST (never auto-published) |
 
 Every galaxy-social channel is one plugin from that repo's `plugins.yml` (`media` in `accounts.yaml`), gets its own draft and opens its own PR. The new-campaign form shows the channels as a grid, who posts (`group`) by where; only the Hub, personal LinkedIn and Galaxy Project LinkedIn are ticked by default (`preselect`).
 
@@ -206,17 +208,19 @@ Everything is local files, no database:
 | `campaigns/<slug>.json` | prompt, drafts, chat, history, sources and images lists, publish results |
 | `campaigns/<slug>/images/` | the campaign's images |
 | `campaigns/<slug>/sources/` | uploaded documents and the extracted text the AI reads (`*.txt`) |
+| `campaigns/<slug>/video/` | optional `.srt`/`.vtt` subtitles and short `.mp4`/`.webm` video clips |
 | `campaigns/current.json` | copy of the last `outreach draft` campaign, for `outreach approve` |
 | `users.json` | dashboard allowlist and roles (mode 600) |
+| `sessions.db` | SQLite session store surviving restarts (`OUTREACH_SESSIONS_FILE`, mode 600) |
 | `.env` | credentials (mode 600) |
 | `~/.cache/outreach-studio/agy-home` | agy's private HOME: settings, sign-in, logs and transcripts of every Gemini run |
 
-`campaigns/`, `users.json` and `.env` are gitignored. Back up `campaigns/` separately.
+`campaigns/`, `users.json`, `sessions.db` and `.env` are gitignored. Back up `campaigns/` separately.
 
 ## Security
 
 - **Sign-in:** GitHub OAuth, then an allowlist (`users.json`) with two roles. Only approvers can publish or retry.
-- **Sessions:** in memory, 12 hours. Restarting the server signs everyone out. Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` when the public URL is HTTPS.
+- **Sessions:** SQLite-backed (`sessions.db`, mode `0600`), 12 hours, surviving server restarts. Removing a user from `users.json` invalidates their session immediately. Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` when the public URL is HTTPS.
 - **Requests:** every form carries a CSRF token. Pages send `X-Frame-Options: DENY` and a Content Security Policy; uploaded files are served with a sandboxing CSP. Request bodies are size-capped, and one user can run at most 3 background jobs at once.
 - **Network:** the server binds to `127.0.0.1`; Tailscale makes it reachable on the tailnet only. Source links are fetched only from public addresses (no private, loopback or link-local IPs).
 - **AI sandbox:** agy runs in a throwaway folder with copies of everything it needs, `--sandbox`, and a single allowed command. The Gemini key goes only to the agy process and is redacted from its error messages.
@@ -259,4 +263,3 @@ Tests never call an AI or publish: providers, agy and the publishers are faked.
 - **Hub or galaxy-social PRs fail with 401:** the GitHub login expired. Run `gh auth login`, then `uv run outreach auth-check`.
 - **LinkedIn fails with 401:** the token expired; `uv run outreach linkedin-oauth`.
 - **Approval blocked by an unknown author:** `git pull` in the galaxy-hub checkout, or add the person to its `CONTRIBUTORS.yaml` first.
-- **Everyone was signed out:** the server restarted (sessions are in memory). Sign in again; unsaved edits in an open page are lost on submit.

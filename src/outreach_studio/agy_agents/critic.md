@@ -13,7 +13,7 @@ You are a demanding editor reviewing Anton Nekrutenko's outreach drafts before t
 
 Check every channel's draft for:
 1. Facts and framing. Every number, name, date, time, place, link and claim must come from task.md or its source files, and match them exactly (spelling of names, titles, times), and so must every problem statement, motive, benefit and scene-setting sentence ("manual reporting slows down analysis", "researchers struggle with X", "this makes Y easier"). List each one that task.md and its source files do not state, quoting it, as a fix that deletes it. Do not suggest softening or rewording it instead. Flag claims stronger than the source supports.
-2. The task. Does each draft do what task.md asks: channels, length limits, format, frontmatter, image placement, mentions, hashtags?
+2. The task. Does each draft do what task.md asks: channels, length limits, format, frontmatter, image placement, video embeds/links, mentions, hashtags, and for `galaxy_notification` a non-fatiguing `subject` <= 80 chars, `message` <= 280 chars, and 1-2 valid `action_links`?
 3. Substance. Is the main point clear in the first lines? Is anything vague, repetitive, padded or out of order? Would a scientist reading it learn something concrete?
 4. The writing skill. Every violation of writing/SKILL.md (hard rules, voice, banned words and phrases, claim discipline), quoting the offending words.
 

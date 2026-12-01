@@ -205,3 +205,18 @@ accounts:
     media: ["mastodon-vgp"]
     auto_merge: false
     persona: *mastodon
+
+  galaxy_notification:
+    platform: galaxy_notification
+    group: "Galaxy Project"
+    name: "Galaxy Broadcast Notification (/api/notifications/broadcast)"
+    env_prefix: "GALAXY"
+    enabled: true
+    preselect: false
+    max_length: 280
+    auto_merge: false
+    persona: >
+      Write a punchy, non-fatiguing in-app Galaxy broadcast notification for researchers actively working in Galaxy.
+      Keep the subject to 80 characters or fewer and the Markdown message to 280 characters or fewer, with 1-2 concrete
+      action_links buttons (action_name + link, e.g. https://galaxyproject.org/agents/ or the announcement URL).
+      State what is new and what the user can try right now, without hype or exclamation marks.

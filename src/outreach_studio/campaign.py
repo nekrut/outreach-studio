@@ -17,17 +17,25 @@ from outreach_studio.generator import (
     ImageInfo,
     LLMError,
     SourceDoc,
+    VideoInfo,
     chat_turn,
     draft_alt_text,
     generate_posts,
 )
 from outreach_studio.publishers import MediaFile, PublishResult
 from outreach_studio.publishers.galaxy_hub import (
+    apply_hub_video_embed,
     hub_author_problems,
     parse_or_format_hub_markdown,
     publish_to_galaxy_hub,
     split_hub_frontmatter,
     unplaced_hub_images,
+)
+from outreach_studio.publishers.galaxy_notification import (
+    galaxy_notification_length,
+    galaxy_notification_problems,
+    parse_or_format_galaxy_notification,
+    publish_to_galaxy_notification,
 )
 from outreach_studio.publishers.galaxy_social import publish_to_galaxy_social
 from outreach_studio.publishers.linkedin import publish_to_linkedin
@@ -39,7 +47,11 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 MEDIA_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_SUBTITLE_BYTES = 2 * 1024 * 1024
+MAX_VIDEO_CLIP_BYTES = 50 * 1024 * 1024
+MAX_VIDEO_ASSETS = 6
 IMAGE_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif"}
+VIDEO_CLIP_TYPES = {"video/mp4": "mp4", "video/webm": "webm"}
 MAX_IMAGES = {"twitter": 4, "linkedin": 20, "galaxy_social": 20, "galaxy_hub": 20}  # per channel
 MAX_CAMPAIGN_IMAGES = 20  # in a campaign's Files
 
@@ -104,6 +116,17 @@ class SourceItem(BaseModel):
     added_at: str = Field(default_factory=_now_iso)
 
 
+class VideoAsset(BaseModel):
+    """A subtitle track (.srt/.vtt) or short native clip (.mp4/.webm) stored in <slug>/video/."""
+
+    name: str
+    kind: Literal["subtitles", "clip"]
+    content_type: str
+    size: int
+    sha256: str = ""
+    uploaded_by: str | None = None
+
+
 class CampaignItem(BaseModel):
     account_id: str
     account_name: str
@@ -128,6 +151,11 @@ class Campaign(BaseModel):
     approved_by: str | None = None
     approved_at: str | None = None
     authors: list[str] = Field(default_factory=list)
+    video_url: str | None = None
+    video_title: str = ""
+    video_series_url: str = ""
+    video_thumbnail: str | None = None  # image name in Campaign.images
+    video_assets: list[VideoAsset] = Field(default_factory=list)
     archived: bool = False
     busy: str | None = None  # label of the running background job
     items: dict[str, CampaignItem] = Field(default_factory=dict)
@@ -141,6 +169,9 @@ class Campaign(BaseModel):
 
     def image(self, name: str) -> MediaItem | None:
         return next((m for m in self.images if m.name == name), None)
+
+    def video_asset(self, name: str) -> VideoAsset | None:
+        return next((a for a in self.video_assets if a.name == name), None)
 
     def save(self, campaigns_dir: Path = CAMPAIGNS_DIR, current: bool = False) -> Path:
         """Write <slug>.json. current=True also copies it to current.json, the campaign `outreach approve`
@@ -221,6 +252,11 @@ def new_campaign(
     sources: list[Extracted] | None = None,
     images: list[tuple[str, bytes]] | None = None,
     busy: str = "Generating drafts…",
+    video_url: str | None = None,
+    video_title: str = "",
+    video_series_url: str = "",
+    video_thumbnail: tuple[str, bytes] | None = None,
+    video_uploads: list[tuple[str, bytes]] | None = None,
 ) -> Campaign:
     """Create and save an empty campaign (drafts are filled in later by fill_campaign), with its files: sources and
     (filename, bytes) images, which add_image has to accept. `busy`: the label of the job that fills it."""
@@ -232,6 +268,9 @@ def new_campaign(
         created_at=now.isoformat(),
         created_by=created_by,
         authors=_clean_authors(authors),
+        video_url=(video_url or "").strip() or None,
+        video_title=" ".join((video_title or "").split()),
+        video_series_url=(video_series_url or "").strip(),
         busy=busy,
         items={
             acc.id: CampaignItem(
@@ -250,8 +289,16 @@ def new_campaign(
         item = add_source(campaign, src, created_by, campaigns_dir)
         campaign.log(created_by or "cli", "added source", item.label)
     added = [add_image(campaign, filename, data, created_by, campaigns_dir).name for filename, data in images or []]
+    if video_thumbnail is not None:
+        thumb_media = add_image(campaign, video_thumbnail[0], video_thumbnail[1], created_by, campaigns_dir)
+        campaign.video_thumbnail = thumb_media.name
+        added.append(thumb_media.name)
+        attach_video_thumbnail_to_socials(campaign)
     if added:
         campaign.log(created_by or "cli", "uploaded", ", ".join(added))
+    for vname, vdata in video_uploads or []:
+        asset = add_video_asset(campaign, vname, vdata, created_by, campaigns_dir)
+        campaign.log(created_by or "cli", "added video asset", asset.name)
     campaign.save(campaigns_dir)
     return campaign
 
@@ -259,6 +306,8 @@ def new_campaign(
 def fill_campaign(
     campaign: Campaign, accounts: list[AccountConfig], mock_llm: bool = False, campaigns_dir: Path = CAMPAIGNS_DIR
 ) -> None:
+    vid = video_info(campaign, campaigns_dir)
+    extra_kw = {"video": vid} if vid is not None else {}
     generated = generate_posts(
         campaign.prompt,
         accounts,
@@ -267,6 +316,7 @@ def fill_campaign(
         authors=campaign.authors or None,
         sources=source_docs(campaign, campaigns_dir),
         images=image_listing(campaign),
+        **extra_kw,
     )
     acc_by_id = {a.id: a for a in accounts}
     for g in generated:
@@ -285,7 +335,10 @@ def fill_campaign(
             item.content = g.content
             if g.images is not None:
                 item.images = g.images
+            if campaign.video_thumbnail:
+                attach_video_thumbnail_to_socials(campaign)
             sync_hub_images(campaign, item)
+            sync_hub_video(campaign, item)
 
 
 def create_campaign_draft(
@@ -298,15 +351,28 @@ def create_campaign_draft(
     authors: list[str] | None = None,
     campaigns_dir: Path = CAMPAIGNS_DIR,
     sources: list[Extracted] | None = None,
+    video_url: str | None = None,
+    video_title: str = "",
+    video_series_url: str = "",
 ) -> Campaign:
     """Synchronous draft (CLI): create, generate, save (also as current.json)."""
     campaign = new_campaign(
-        prompt, accounts, url=url, created_by=created_by, authors=authors, campaigns_dir=campaigns_dir, sources=sources
+        prompt,
+        accounts,
+        url=url,
+        created_by=created_by,
+        authors=authors,
+        campaigns_dir=campaigns_dir,
+        sources=sources,
+        video_url=video_url,
+        video_title=video_title,
+        video_series_url=video_series_url,
     )
     try:
         if custom_items:
             for acc_id, item in campaign.items.items():
                 item.content = custom_items.get(acc_id, "")
+                sync_hub_video(campaign, item)
         else:
             fill_campaign(campaign, accounts, mock_llm=mock_llm, campaigns_dir=campaigns_dir)
     except BaseException as exc:  # Ctrl+C too: never leave the campaign marked busy on disk
@@ -320,7 +386,25 @@ def create_campaign_draft(
 
 
 def normalize_hub_content(campaign: Campaign, text: str) -> str:
-    return parse_or_format_hub_markdown(text, authors=campaign.authors or None)[0].strip()
+    formatted = parse_or_format_hub_markdown(text, authors=campaign.authors or None)[0].strip()
+    if campaign.video_url or any(a.kind == "clip" for a in campaign.video_assets):
+        clip = next((a.name for a in campaign.video_assets if a.kind == "clip"), "")
+        sub = next((a.name for a in campaign.video_assets if a.kind == "subtitles"), "")
+        formatted = apply_hub_video_embed(
+            formatted,
+            video_url=campaign.video_url,
+            title=campaign.video_title,
+            thumbnail=campaign.video_thumbnail,
+            series_url=campaign.video_series_url,
+            clip_name=clip,
+            subtitle_name=sub,
+        )
+    return formatted.strip()
+
+
+def normalize_notification_content(campaign: Campaign, text: str) -> str:
+    fallback = campaign.url or campaign.video_url or "https://galaxyproject.org/agents/"
+    return parse_or_format_galaxy_notification(text, default_url=fallback)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -338,6 +422,159 @@ def sources_dir(slug: str, campaigns_dir: Path = CAMPAIGNS_DIR) -> Path:
     if not SLUG_RE.match(slug):
         raise ValueError(f"Invalid campaign id: {slug!r}")
     return campaigns_dir / slug / "sources"
+
+
+def video_dir(slug: str, campaigns_dir: Path = CAMPAIGNS_DIR) -> Path:
+    if not SLUG_RE.match(slug):
+        raise ValueError(f"Invalid campaign id: {slug!r}")
+    return campaigns_dir / slug / "video"
+
+
+def sniff_video_clip_type(data: bytes) -> str | None:
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video/mp4"
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return "video/webm"
+    return None
+
+
+def parse_subtitle_text(data: bytes) -> str | None:
+    """Extract dialogue lines from UTF-8 .srt / .vtt bytes; None if binary/invalid."""
+    if not data or b"\x00" in data:
+        return None
+    try:
+        raw = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    lines: list[str] = []
+    for line in raw.replace("\r\n", "\n").splitlines():
+        s = line.strip()
+        if not s or s == "WEBVTT" or s.isdigit() or "-->" in s:
+            continue
+        lines.append(s)
+    return "\n".join(lines)
+
+
+def video_asset_problem(campaign: Campaign, filename: str, data: bytes) -> str | None:
+    label = filename or "upload"
+    if not data:
+        return f"{label}: file is empty"
+    if len(campaign.video_assets) >= MAX_VIDEO_ASSETS:
+        return f"{label}: a campaign holds at most {MAX_VIDEO_ASSETS} video/subtitle files"
+    lower = label.lower()
+    clip_type = sniff_video_clip_type(data)
+    if lower.endswith((".srt", ".vtt")) and clip_type is None:
+        if len(data) > MAX_SUBTITLE_BYTES:
+            return f"{label}: subtitle file is larger than {MAX_SUBTITLE_BYTES // (1024 * 1024)} MB"
+        if parse_subtitle_text(data) is None:
+            return f"{label}: not a valid UTF-8 .srt or .vtt subtitle file"
+    elif clip_type is not None or lower.endswith((".mp4", ".webm")):
+        if len(data) > MAX_VIDEO_CLIP_BYTES:
+            return f"{label}: video clip is larger than {MAX_VIDEO_CLIP_BYTES // (1024 * 1024)} MB"
+        if clip_type is None:
+            return f"{label}: not a valid MP4 or WebM video clip"
+    else:
+        return f"{label}: expected a .srt/.vtt subtitle file or .mp4/.webm video clip"
+    sha256 = hashlib.sha256(data).hexdigest()
+    same = next((a.name for a in campaign.video_assets if a.sha256 == sha256), None)
+    if same:
+        return f"{label}: already attached as {same}"
+    return None
+
+
+def add_video_asset(
+    campaign: Campaign,
+    filename: str,
+    data: bytes,
+    uploaded_by: str | None,
+    campaigns_dir: Path = CAMPAIGNS_DIR,
+) -> VideoAsset:
+    label = filename or "video"
+    problem = video_asset_problem(campaign, label, data)
+    if problem:
+        raise ValueError(problem)
+    lower = label.lower()
+    clip_type = sniff_video_clip_type(data)
+    if clip_type is not None:
+        kind: Literal["subtitles", "clip"] = "clip"
+        ext = VIDEO_CLIP_TYPES[clip_type]
+        ctype = clip_type
+    else:
+        kind = "subtitles"
+        ext = "vtt" if lower.endswith(".vtt") else "srt"
+        ctype = "text/vtt" if ext == "vtt" else "application/x-subrip"
+    sha256 = hashlib.sha256(data).hexdigest()
+    folder = video_dir(campaign.slug, campaigns_dir)
+    stem, taken = _media_stem(label), {a.name for a in campaign.video_assets}
+    name, n = f"{stem}.{ext}", 2
+    while name in taken or ((folder / name).exists() and _sha256_file(folder / name) != sha256):
+        name, n = f"{stem}-{n}.{ext}", n + 1
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(data)
+    asset = VideoAsset(name=name, kind=kind, content_type=ctype, size=len(data), sha256=sha256, uploaded_by=uploaded_by)
+    campaign.video_assets.append(asset)
+    return asset
+
+
+def remove_video_asset(campaign: Campaign, name: str, campaigns_dir: Path = CAMPAIGNS_DIR) -> str | None:
+    asset = campaign.video_asset(name)
+    if asset is None or not MEDIA_NAME_RE.fullmatch(name):
+        return "That video asset is gone; reload the page."
+    campaign.video_assets = [a for a in campaign.video_assets if a.name != name]
+    (video_dir(campaign.slug, campaigns_dir) / name).unlink(missing_ok=True)
+    for item in campaign.items.values():
+        sync_hub_video(campaign, item)
+    return None
+
+
+def video_info(campaign: Campaign, campaigns_dir: Path = CAMPAIGNS_DIR) -> VideoInfo | None:
+    sub_asset = next((a for a in campaign.video_assets if a.kind == "subtitles"), None)
+    clip_asset = next((a for a in campaign.video_assets if a.kind == "clip"), None)
+    sub_text = ""
+    if sub_asset is not None:
+        sub_path = video_dir(campaign.slug, campaigns_dir) / sub_asset.name
+        if sub_path.is_file():
+            sub_text = parse_subtitle_text(sub_path.read_bytes()) or ""
+    info = VideoInfo(
+        url=campaign.video_url or "",
+        title=campaign.video_title or "",
+        series_url=campaign.video_series_url or "",
+        thumbnail=campaign.video_thumbnail or "",
+        subtitles_text=sub_text,
+        clip_name=clip_asset.name if clip_asset else "",
+        subtitle_name=sub_asset.name if sub_asset else "",
+    )
+    return info if (info.active() or info.subtitles_text or info.thumbnail) else None
+
+
+def sync_hub_video(campaign: Campaign, item: CampaignItem) -> None:
+    """Keep an unpublished Hub article's embedded video card/iframe synced with campaign video metadata."""
+    if item.platform != "galaxy_hub" or item.published or not item.content.strip():
+        return
+    clip = next((a.name for a in campaign.video_assets if a.kind == "clip"), "")
+    sub = next((a.name for a in campaign.video_assets if a.kind == "subtitles"), "")
+    item.content = apply_hub_video_embed(
+        item.content,
+        video_url=campaign.video_url,
+        title=campaign.video_title,
+        thumbnail=campaign.video_thumbnail,
+        series_url=campaign.video_series_url,
+        clip_name=clip,
+        subtitle_name=sub,
+    )
+
+
+def attach_video_thumbnail_to_socials(campaign: Campaign) -> None:
+    """Ensure the campaign's video thumbnail is attached to unpublished LinkedIn & galaxy-social drafts."""
+    thumb = campaign.video_thumbnail
+    if not thumb or campaign.image(thumb) is None:
+        return
+    for item in campaign.items.values():
+        if not item.enabled or item.published or item.platform not in ("linkedin", "galaxy_social"):
+            continue
+        limit = MAX_IMAGES.get(item.platform, 20)
+        if thumb not in item.images and len(item.images) < limit:
+            item.images.append(thumb)
 
 
 def add_source(campaign: Campaign, src: Extracted, added_by: str | None, campaigns_dir: Path = CAMPAIGNS_DIR) -> SourceItem:
@@ -519,6 +756,8 @@ def set_channel_image(campaign: Campaign, account_id: str, name: str, on: bool) 
         return "That image or channel is gone; reload the page."
     if item.published:
         return f"{item.account_name} is already published."
+    if item.platform == "galaxy_notification":
+        return "Galaxy broadcast notifications use action_links rather than image attachments."
     if not on:
         if name in item.images:
             item.images.remove(name)
@@ -551,6 +790,10 @@ def remove_image(campaign: Campaign, name: str, campaigns_dir: Path = CAMPAIGNS_
         if item.platform == "galaxy_hub":
             item.content = _drop_hub_image(item.content, name)
     campaign.images = [m for m in campaign.images if m.name != name]
+    if campaign.video_thumbnail == name:
+        campaign.video_thumbnail = None
+        for item in campaign.items.values():
+            sync_hub_video(campaign, item)
     (images_dir(campaign.slug, campaigns_dir) / name).unlink(missing_ok=True)
     return None
 
@@ -674,6 +917,8 @@ def run_chat(
     transcript = [
         (m.user if m.role == "user" else "assistant", m.text) for m in history if m.role != "system"
     ]
+    vid = video_info(campaign, campaigns_dir)
+    extra_kw = {"video": vid} if vid is not None else {}
     return chat_turn(
         campaign.prompt,
         campaign.url,
@@ -686,6 +931,7 @@ def run_chat(
         images=image_listing(campaign),
         mock_llm=mock_llm,
         sources=source_docs(campaign, campaigns_dir),
+        **extra_kw,
     )
 
 
@@ -697,12 +943,13 @@ def apply_chat_reply(campaign: Campaign, reply: ChatReply, user: str) -> list[st
             continue
         if acc_id in reply.drafts:
             item.content = reply.drafts[acc_id]
-        if acc_id in reply.images:
+        if acc_id in reply.images and item.platform != "galaxy_notification":
             dropped = [n for n in item.images if n not in reply.images[acc_id]]
             item.images = [n for n in reply.images[acc_id] if campaign.image(n)]
             for name in dropped if item.platform == "galaxy_hub" else []:
                 item.content = _drop_hub_image(item.content, name)
         sync_hub_images(campaign, item)
+        sync_hub_video(campaign, item)
         changed.append(acc_id)
     campaign.chat.append(ChatMessage(user="AI", role="assistant", text=reply.reply, changed=changed))
     campaign.log(user, "revised", ", ".join(changed) or "no changes")
@@ -715,7 +962,11 @@ def apply_chat_reply(campaign: Campaign, reply: ChatReply, user: str) -> list[st
 
 
 def item_length(item: CampaignItem) -> int:
-    return x_weighted_length(item.content) if item.platform == "twitter" else len(item.content)
+    if item.platform == "twitter":
+        return x_weighted_length(item.content)
+    if item.platform == "galaxy_notification":
+        return galaxy_notification_length(item.content)
+    return len(item.content)
 
 
 def hub_authorship(meta: dict | None) -> list[str]:
@@ -727,18 +978,27 @@ def hub_authorship(meta: dict | None) -> list[str]:
     return [str(a) for a in authorship if isinstance(a, (str, int)) and str(a).strip()]
 
 
-def approval_problems(campaign: Campaign) -> list[str]:
+def approval_problems(campaign: Campaign, include_broadcast: bool = True) -> list[str]:
     """Human-readable reasons the campaign can't be approved yet (empty list = ready)."""
     problems: list[str] = []
     if campaign.busy:
         problems.append(f"Wait until the current job finishes: {campaign.busy}")
-    pending = [i for i in campaign.items.values() if i.enabled and not i.published]
+    pending = [
+        i
+        for i in campaign.items.values()
+        if i.enabled and not i.published and (include_broadcast or i.platform != "galaxy_notification")
+    ]
     if not pending:
         problems.append("Nothing left to publish")
+    if campaign.video_thumbnail and campaign.image(campaign.video_thumbnail) is None:
+        problems.append(f"Video thumbnail {campaign.video_thumbnail} is no longer in Files")
     for item in pending:
         label = item.account_name
         if not item.content.strip():
             problems.append(f"{label}: draft is empty")
+        elif item.platform == "galaxy_notification":
+            for p in galaxy_notification_problems(item.content):
+                problems.append(f"{label}: {p}")
         elif item.platform != "galaxy_hub" and item_length(item) > item.max_length:
             problems.append(f"{label}: {item_length(item)} characters, over the {item.max_length} limit")
         limit = MAX_IMAGES.get(item.platform, 20)
@@ -763,6 +1023,8 @@ def approval_problems(campaign: Campaign) -> list[str]:
             for name in unplaced_hub_images(item.content, item.images):
                 problems.append(f"{label}: image {name} is not placed in the article")
     used = {n for item in pending for n in item.images}
+    if campaign.video_thumbnail and any(i.platform == "galaxy_hub" for i in pending):
+        used.add(campaign.video_thumbnail)
     for m in campaign.images:
         if m.name not in used:
             continue
@@ -773,12 +1035,29 @@ def approval_problems(campaign: Campaign) -> list[str]:
     return problems
 
 
+def _hub_extra_files(campaign: Campaign, content: str, campaigns_dir: Path = CAMPAIGNS_DIR) -> list[tuple[str, Path]]:
+    """Any video/subtitle assets referenced as ./<name> inside the Hub article."""
+    extra: list[tuple[str, Path]] = []
+    if not campaign.video_assets:
+        return extra
+    vdir = video_dir(campaign.slug, campaigns_dir)
+    for asset in campaign.video_assets:
+        if asset.name in content and (vdir / asset.name).is_file():
+            extra.append((asset.name, vdir / asset.name))
+    if campaign.video_thumbnail and f"./{campaign.video_thumbnail}" in content:
+        tpath = images_dir(campaign.slug, campaigns_dir) / campaign.video_thumbnail
+        if tpath.is_file():
+            extra.append((campaign.video_thumbnail, tpath))
+    return extra
+
+
 def _publish_item(
     acc: AccountConfig,
     content: str,
     dry_run: bool = False,
     media: list[MediaFile] | None = None,
     authors: list[str] | None = None,
+    extra_files: list[tuple[str, Path]] | None = None,
 ) -> PublishResult:
     if acc.platform == "twitter":
         return publish_to_twitter(acc, content, dry_run=dry_run, media=media)
@@ -787,7 +1066,13 @@ def _publish_item(
     if acc.platform == "galaxy_social":
         return publish_to_galaxy_social(acc, content, dry_run=dry_run, media=media)
     if acc.platform == "galaxy_hub":
+        if extra_files:
+            return publish_to_galaxy_hub(
+                acc, content, dry_run=dry_run, media=media, authors=authors, extra_files=extra_files
+            )
         return publish_to_galaxy_hub(acc, content, dry_run=dry_run, media=media, authors=authors)
+    if acc.platform == "galaxy_notification":
+        return publish_to_galaxy_notification(acc, content, dry_run=dry_run)
     return PublishResult(
         account_id=acc.id,
         account_name=acc.name,
@@ -805,11 +1090,16 @@ def publish_campaign(
     approved_by: str | None = None,
     campaigns_dir: Path = CAMPAIGNS_DIR,
     only: list[str] | None = None,
+    include_broadcast: bool = False,
 ) -> list[PublishResult]:
     results: list[PublishResult] = []
     for item_id, item in campaign.items.items():
         # Never re-post a channel that already went out (retry after a partial failure)
         if not item.enabled or item.published or (only is not None and item_id not in only):
+            continue
+        # NEVER auto-publish Galaxy broadcast notifications during bulk campaign approve;
+        # require explicit card Publish (`only=["galaxy_notification"]`), `include_broadcast=True`, or `dry_run=True`.
+        if item.platform == "galaxy_notification" and not dry_run and only is None and not include_broadcast:
             continue
         acc = cfg.accounts.get(item_id)
         if not acc:
@@ -823,12 +1113,18 @@ def publish_campaign(
             )
         else:
             try:
+                extra = (
+                    _hub_extra_files(campaign, item.content, campaigns_dir)
+                    if acc.platform == "galaxy_hub"
+                    else None
+                )
                 res = _publish_item(
                     acc,
                     item.content,
                     dry_run=dry_run,
                     media=media_files(campaign, item_id, campaigns_dir) or None,
                     authors=campaign.authors or None,
+                    extra_files=extra or None,
                 )
             except Exception as exc:  # one broken channel must not stop the others
                 res = PublishResult(
@@ -892,6 +1188,8 @@ def render_campaign_markdown(campaign: Campaign) -> str:
     ]
     if campaign.url:
         lines.append(f"- **Target Link:** {campaign.url}")
+    if campaign.video_url:
+        lines.append(f"- **Video URL:** {campaign.video_url}")
     if campaign.authors:
         lines.append(f"- **Hub Authors:** {', '.join(campaign.authors)}")
 
