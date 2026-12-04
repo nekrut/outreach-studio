@@ -31,6 +31,14 @@ DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 DEFAULT_AGY_MODEL = "gemini-4-hydrogen-high"
 DEFAULT_AGY_EFFORT = "high"
 AGY_TIMEOUT_SECONDS = 3600  # the agy pipeline runs four Gemini agents in a row at high effort
+AGY_IMAGE_TIMEOUT_SECONDS = 180  # single-turn vision call for image alt text
+_IMAGE_EXT = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
 # Sources add time: the writer and the critic each read them in full, 46 KB per call, then work in that context.
 # A 645k-character abstract book took the writer 17 minutes
 AGY_SOURCE_SECONDS_PER_1K_CHARS = 4
@@ -437,6 +445,10 @@ _AGY_PROMPT = (
     "Read task.md in this folder and do exactly what it asks. Do not create or edit files and do not run commands. "
     "Reply with the requested JSON object only."
 )
+_AGY_IMAGE_PROMPT = (
+    "Read task.md and inspect {filename} in this folder using your file reading tool, then do exactly what task.md asks. "
+    "Do not create or edit files and do not run commands. Reply with the alt text only."
+)
 _AGY_PIPELINE_PROMPT = "Run the outreach writing pipeline for task.md."
 _AGY_STAGES = {
     "critic": "Gemini: critiquing the draft (2/4)",
@@ -484,15 +496,16 @@ def _call_agy(
     model: str | None,
     effort: str | None = None,
     sources: list[SourceDoc] | None = None,
+    image: tuple[bytes, str] | None = None,
 ) -> str:
     """Run the agy (Antigravity) CLI headless, on the Gemini subscription agy is signed in to or else on
     GEMINI_API_KEY. If the subscription is out of quota or its sign-in fails, the call reruns on the key.
 
     Each run is sandboxed in a throwaway folder that holds the task and a copy of the writing skills. agy
     auto-approves edits inside its workspace in print mode, so it never gets the real writing repo, and --sandbox
-    denies anything outside the folder. With the writing repo present, Gemini runs the whole pipeline itself: an
-    editor agent has a writer draft, a critic review, the writer rewrite, and a style editor apply the writing
-    skill and lint (agy_agents/)."""
+    denies anything outside the folder. With the writing repo present (and no image alt-text call), Gemini runs the
+    whole pipeline itself: an editor agent has a writer draft, a critic review, the writer rewrite, and a style
+    editor apply the writing skill and lint (agy_agents/)."""
     if not shutil.which("agy"):
         raise LLMError("agy CLI not found (install Antigravity CLI or pick another OUTREACH_LLM_PROVIDER)")
     auth = agy_auth()
@@ -503,14 +516,14 @@ def _call_agy(
             "or GEMINI_API_KEY in .env"
         )
     if auth == "api-key":
-        return _run_agy(system_prompt, user_prompt, model, effort, key, sources)
+        return _run_agy(system_prompt, user_prompt, model, effort, key, sources, image=image)
     try:
-        return _run_agy(system_prompt, user_prompt, model, effort, None, sources)
+        return _run_agy(system_prompt, user_prompt, model, effort, None, sources, image=image)
     except LLMError as exc:
         if not key or not _AGY_ACCOUNT_ERROR.search(str(exc)):
             raise
         _report("Gemini: subscription unavailable, switching to the API key")
-        return _run_agy(system_prompt, user_prompt, model, effort, key, sources)
+        return _run_agy(system_prompt, user_prompt, model, effort, key, sources, image=image)
 
 
 def _run_agy(
@@ -520,6 +533,7 @@ def _run_agy(
     effort: str | None,
     key: str | None,
     sources: list[SourceDoc] | None = None,
+    image: tuple[bytes, str] | None = None,
 ) -> str:
     """One headless agy run: on the Gemini API with `key`, else on the Google account signed in to agy."""
 
@@ -544,14 +558,24 @@ def _run_agy(
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
     with tempfile.TemporaryDirectory(prefix="outreach-agy-") as workdir:
         work = Path(workdir)
-        pipeline = _agy_workspace(work)
-        listing = _agy_sources(work, sources) if sources else ""
-        timeout = AGY_TIMEOUT_SECONDS + sum(
-            len(src.text) * AGY_SOURCE_SECONDS_PER_1K_CHARS // 1000
-            if src.text.strip()
-            else src.pages * AGY_SOURCE_SECONDS_PER_SCANNED_PAGE
-            for src in sources or []
-        )
+        if image is not None:
+            img_bytes, media_type = image
+            image_name = f"image{_IMAGE_EXT.get(media_type.lower(), '.png')}"
+            (work / image_name).write_bytes(img_bytes)
+            pipeline = False
+            listing = ""
+            timeout = AGY_IMAGE_TIMEOUT_SECONDS
+            prompt = _AGY_IMAGE_PROMPT.format(filename=image_name)
+        else:
+            pipeline = _agy_workspace(work)
+            listing = _agy_sources(work, sources) if sources else ""
+            timeout = AGY_TIMEOUT_SECONDS + sum(
+                len(src.text) * AGY_SOURCE_SECONDS_PER_1K_CHARS // 1000
+                if src.text.strip()
+                else src.pages * AGY_SOURCE_SECONDS_PER_SCANNED_PAGE
+                for src in sources or []
+            )
+            prompt = _AGY_PIPELINE_PROMPT if pipeline else _AGY_PROMPT
         task = f"# Instructions\n\n{system_prompt}\n\n# Request\n\n{user_prompt}{listing}\n"
         (work / "task.md").write_text(task, "utf-8")
         if pipeline:
@@ -559,7 +583,7 @@ def _run_agy(
             # the style editor may run the author's linter and nothing else
             settings["permissions"] = {"allow": [f"command({sys.executable} tools/lint_drafts.py)"]}
         cmd = [
-            "agy", "-p", _AGY_PIPELINE_PROMPT if pipeline else _AGY_PROMPT,
+            "agy", "-p", prompt,
             *(["--agent", "outreach-editor"] if pipeline else []),
             *(["--settings", json.dumps(settings)] if settings else []),
             "--model", model or DEFAULT_AGY_MODEL,
@@ -721,18 +745,36 @@ def _call_openai(system_prompt: str, user_prompt: str, api_key: str, model: str 
     return resp.json()["choices"][0]["message"]["content"]
 
 
-def _call_gemini(system_prompt: str, user_prompt: str, api_key: str, model: str | None) -> str:
+def alt_text_uses_claude_fallback() -> bool:
+    """True only when the active text provider cannot see images directly and falls back to the claude CLI."""
+    return _resolve_provider() not in ("agy", "gemini", "claude-cli")
+
+
+def _call_gemini(
+    system_prompt: str,
+    user_prompt: str,
+    api_key: str,
+    model: str | None,
+    image: tuple[bytes, str] | None = None,
+) -> str:
     model_name = model or "gemini-2.5-flash"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    parts: list[dict] = []
+    if image is not None:
+        raw, media_type = image
+        parts.append({"inlineData": {"mimeType": media_type, "data": base64.standard_b64encode(raw).decode("ascii")}})
+    parts.append({"text": user_prompt})
+    payload: dict = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": parts}],
+    }
+    if image is None:
+        payload["generationConfig"] = {"responseMimeType": "application/json"}
     resp = httpx.post(
         url,
         # A header, not ?key=: the request URL ends up in httpx error messages
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-        json={
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json"},
-        },
+        json=payload,
         timeout=300.0,
     )
     resp.raise_for_status()
@@ -793,10 +835,10 @@ def _complete(
         raise LLMError(
             "No LLM available: install/log in to the `claude` CLI or set an API key in .env (or use --mock-llm)"
         )
-    if image and provider != "claude-cli":
-        # Alt text needs to see the image: the claude CLI does that, whichever provider writes the text
+    if image and provider not in ("claude-cli", "agy", "gemini"):
+        # Providers without image support fall back to the claude CLI for alt text
         if not shutil.which("claude"):
-            raise LLMError("Image understanding (alt text) needs the claude CLI provider")
+            raise LLMError("Image understanding (alt text) needs agy, gemini, or the claude CLI provider")
         provider, model_override = "claude-cli", None
     if sources and provider != "agy":
         user_prompt += _inline_sources(sources)
@@ -807,12 +849,16 @@ def _complete(
                 return _call_claude_cli(system_prompt, user_prompt, model_override, image)
             if provider == "agy":
                 effort = os.getenv("OUTREACH_LLM_EFFORT") or None
+                if image is not None:
+                    return _call_agy(system_prompt, user_prompt, model_override, effort, sources, image=image)
                 return _call_agy(system_prompt, user_prompt, model_override, effort, sources)
             if provider == "anthropic":
                 return _call_anthropic(system_prompt, user_prompt, anthropic_key, model_override)
             if provider == "openai":
                 return _call_openai(system_prompt, user_prompt, openai_key, model_override)
             if provider == "gemini":
+                if image is not None:
+                    return _call_gemini(system_prompt, user_prompt, gemini_key, model_override, image=image)
                 return _call_gemini(system_prompt, user_prompt, gemini_key, model_override)
     except httpx.HTTPStatusError as exc:
         # Not str(exc): it contains the request URL. Errors reach the campaign chat, its JSON and Slack.

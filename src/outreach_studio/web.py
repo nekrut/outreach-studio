@@ -68,7 +68,7 @@ from outreach_studio.campaign import (
     video_dir,
 )
 from outreach_studio.config import AccountConfig, StudioConfig
-from outreach_studio.generator import progress_to, reads_scanned_pdfs, text_model_label
+from outreach_studio.generator import alt_text_uses_claude_fallback, progress_to, reads_scanned_pdfs, text_model_label
 from outreach_studio.publishers import PublishResult
 from outreach_studio.publishers import linkedin as linkedin_pub
 from outreach_studio.publishers.galaxy_hub import (
@@ -430,10 +430,12 @@ def _ai_note() -> str:
             ". Gemini runs four agents: a writer drafts, a critic reviews, the writer rewrites, "
             "and a style editor applies the writing skills and runs Anton's linter"
         )
-    return (
-        f"Text is written by <b>{html.escape(text_model_label())}</b>{skills}{pipeline}. "
-        "Image alt text is drafted by Claude."
-    )
+    if alt_text_uses_claude_fallback():
+        return (
+            f"Text is written by <b>{html.escape(text_model_label())}</b>{skills}{pipeline}. "
+            "Image alt text is drafted by Claude."
+        )
+    return f"Text and image alt text are written by <b>{html.escape(text_model_label())}</b>{skills}{pipeline}."
 
 
 def _heading(campaign: Campaign) -> str:

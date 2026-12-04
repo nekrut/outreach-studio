@@ -199,20 +199,82 @@ def test_claude_cli_errors(monkeypatch) -> None:
         generator._call_claude_cli("s", "u", None)
 
 
-def test_alt_text_needs_claude_cli(monkeypatch) -> None:
+def test_alt_text_uses_agy_directly_and_falls_back_for_other_apis(monkeypatch) -> None:
+    # With agy configured, image alt text goes straight to agy (no claude CLI needed!)
+    seen = {}
     monkeypatch.setenv("OUTREACH_LLM_PROVIDER", "agy")
+    monkeypatch.setenv("OUTREACH_LLM_MODEL", "gemini-4-hydrogen-high")
+    monkeypatch.setattr(generator.shutil, "which", lambda name: "/usr/bin/agy" if name == "agy" else None)
+    monkeypatch.setattr(generator, "_call_claude_cli", lambda *a, **k: pytest.fail("agy should draft alt text directly"))
+    monkeypatch.setattr(
+        generator,
+        "_call_agy",
+        lambda s, u, model, effort=None, sources=None, image=None: seen.update(model=model, image=image) or "A bar chart",
+    )
+    assert generator.draft_alt_text(png_bytes(), "image/png", "ctx") == "A bar chart"
+    assert seen["model"] == "gemini-4-hydrogen-high" and seen["image"][1] == "image/png"
+    assert not generator.alt_text_uses_claude_fallback()
+
+    # For API providers without image wiring (e.g. openai), fall back to claude CLI if installed, else raise clearly
+    monkeypatch.setenv("OUTREACH_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(generator.shutil, "which", lambda name: None)
     with pytest.raises(LLMError, match="claude CLI"):
         generator.draft_alt_text(png_bytes(), "image/png", "ctx")
     assert generator.draft_alt_text(png_bytes(), "image/png", "ctx", mock_llm=True) == "Mock alt text"
-    # with the claude CLI installed, alt text goes there even when another provider writes the text
-    seen = {}
+    assert generator.alt_text_uses_claude_fallback()
+
+    seen_cli = {}
     monkeypatch.setattr(generator.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(generator, "_call_agy", lambda *a, **k: pytest.fail("agy cannot see images"))
-    monkeypatch.setattr(generator, "_call_claude_cli", lambda s, u, model, image: seen.update(model=model, image=image) or "A chart")
-    monkeypatch.setenv("OUTREACH_LLM_MODEL", "gemini-4-hydrogen-high")
+    monkeypatch.setattr(
+        generator,
+        "_call_claude_cli",
+        lambda s, u, model, image: seen_cli.update(model=model, image=image) or "A chart",
+    )
     assert generator.draft_alt_text(png_bytes(), "image/png", "ctx") == "A chart"
-    assert seen["model"] is None and seen["image"][1] == "image/png"
+    assert seen_cli["model"] is None and seen_cli["image"][1] == "image/png"
+
+
+def test_run_agy_image_writes_sandbox_file_and_skips_pipeline(monkeypatch, tmp_path) -> None:
+    from pathlib import Path
+
+    captured = {}
+
+    class _FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd, cwd, **_kw):
+            captured["cmd"] = cmd
+            captured["files"] = sorted(p.name for p in Path(cwd).iterdir())
+            captured["task"] = (Path(cwd) / "task.md").read_text(encoding="utf-8")
+            self.stdout = iter([json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "A cosmic cyclops."}}) + "\n"])
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setenv("OUTREACH_AGY_HOME", str(tmp_path / "agy-home"))
+    monkeypatch.setenv("OUTREACH_AGY_AUTH", "api-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "gk")
+    monkeypatch.setattr(generator.shutil, "which", lambda name: "/usr/bin/agy")
+    monkeypatch.setattr(generator.subprocess, "Popen", _FakeProc)
+
+    out = generator._call_agy("SYS", "CTX", "gemini-4-hydrogen-high", "high", image=(png_bytes(), "image/png"))
+    assert out == "A cosmic cyclops."
+    assert "image.png" in captured["files"]
+    assert "work" not in captured["files"]  # skips 4-agent writing pipeline
+    assert "--agent" not in captured["cmd"]
+    assert "image.png" in captured["cmd"][captured["cmd"].index("-p") + 1]
+
+    # Verify dashboard AI banner no longer mentions Claude when agy handles both text and alt text
+    from outreach_studio import web
+
+    monkeypatch.setenv("OUTREACH_LLM_PROVIDER", "agy")
+    note = web._ai_note()
+    assert "Text and image alt text are written by" in note
+    assert "Claude" not in note
 
 
 def test_generate_posts_via_cli_enforces_authors_and_limits(monkeypatch, cfg) -> None:
