@@ -22,7 +22,16 @@ from outreach_studio.generator import (
     draft_alt_text,
     generate_posts,
 )
+from outreach_studio.image_import import (
+    ImportProblem,
+    Origin,
+    collect,
+    document_images,
+    hub_post_images,
+    web_images,
+)
 from outreach_studio.publishers import MediaFile, PublishResult
+from outreach_studio.publishers import galaxy_hub as _galaxy_hub
 from outreach_studio.publishers.galaxy_hub import (
     apply_hub_video_embed,
     hub_author_problems,
@@ -834,6 +843,62 @@ def image_listing(campaign: Campaign) -> list[ImageInfo]:
         ImageInfo(m.name, m.alt_text, tuple(i.account_id for i in open_items if m.name in i.images))
         for m in campaign.images
     ]
+
+
+_HUB_REF = re.compile(r"^\d{4}-\d{2}-\d{2}-|(?:^|/)content/news/|galaxyproject\.org/news/", re.IGNORECASE)
+
+
+def find_campaign_images(
+    campaign: Campaign,
+    ref: str,
+    campaigns_dir: Path = CAMPAIGNS_DIR,
+    hub_path: Path | None = None,
+    transport: object | None = None,
+) -> Origin:
+    """What a reference offers the campaign: a merged Galaxy Hub news post, a web page or image address, or a
+    document already attached as a source (`source:<key>`). Nothing is stored; raises ImportProblem."""
+    ref = (ref or "").strip()
+    if not ref:
+        raise ImportProblem("Paste a Galaxy Hub news address, a web address, or pick a document.")
+    if ref.startswith("source:"):
+        key = ref.removeprefix("source:")
+        src = next((s for s in campaign.sources if source_key(s) == key), None)
+        if src is None or not src.file:
+            raise ImportProblem("That document is no longer attached to this campaign.")
+        return document_images(sources_dir(campaign.slug, campaigns_dir) / src.file, src.label)
+    if _HUB_REF.search(ref):
+        return hub_post_images(ref, hub_path or _galaxy_hub.DEFAULT_HUB_LOCAL_PATH)
+    if re.match(r"^https?://", ref):
+        return web_images(ref, transport)  # type: ignore[arg-type]
+    raise ImportProblem(
+        f"{ref[:120]}: use a Galaxy Hub news address or post folder (2026-11-10-name), or a web address."
+    )
+
+
+def import_images(
+    campaign: Campaign,
+    origin: Origin,
+    keys: list[str],
+    user: str | None,
+    campaigns_dir: Path = CAMPAIGNS_DIR,
+    transport: object | None = None,
+) -> tuple[list[str], list[str]]:
+    """Put the picked images into the campaign's Files, on no channel yet, keeping any alt text their origin
+    wrote. Returns (names added, what was refused)."""
+    added: list[str] = []
+    problems: list[str] = []
+    for found in collect(origin, keys, transport):  # type: ignore[arg-type]
+        try:
+            media = add_image(campaign, found.name, found.data, user, campaigns_dir)
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        if found.alt:
+            media.alt_text = found.alt  # written by a person at the origin, still to be confirmed here
+        added.append(media.name)
+    if added:
+        campaign.log(user, "imported", f"{', '.join(added)} from {origin.label}")
+    return added, problems
 
 
 def _adopt_channel_media(campaign: Campaign, campaigns_dir: Path) -> None:

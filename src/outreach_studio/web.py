@@ -45,8 +45,10 @@ from outreach_studio.campaign import (
     clear_stale_busy,
     draft_alt_texts,
     fill_campaign,
+    find_campaign_images,
     hub_authorship,
     image_upload_problems,
+    import_images,
     images_dir,
     item_length,
     list_campaigns,
@@ -69,6 +71,7 @@ from outreach_studio.campaign import (
 )
 from outreach_studio.config import AccountConfig, StudioConfig
 from outreach_studio.generator import alt_text_uses_claude_fallback, progress_to, reads_scanned_pdfs, text_model_label
+from outreach_studio.image_import import ImportProblem, Origin
 from outreach_studio.publishers import PublishResult
 from outreach_studio.publishers import linkedin as linkedin_pub
 from outreach_studio.publishers.galaxy_hub import (
@@ -1499,7 +1502,14 @@ def _source_rows(app: DashboardApp, campaign: Campaign, removable: bool, dis: st
             if removable
             else ""
         )
-        rows.append(f'<li>{link} <span class="muted">{" · ".join(facts)}</span>{remove}{preview}</li>')
+        # Only a PDF or Word file carries its images; a page's are fetched from the page itself
+        grab = (
+            f' <button type="submit" name="action" value="find-images:source:{html.escape(source_key(src))}"'
+            f' class="small"{dis} formnovalidate>Import images</button>'
+            if removable and src.file and src.content_type in ("application/pdf", DOCX_TYPE)
+            else ""
+        )
+        rows.append(f'<li>{link} <span class="muted">{" · ".join(facts)}</span>{remove}{grab}{preview}</li>')
     return "".join(rows)
 
 
@@ -1543,7 +1553,51 @@ def _image_cell(app: DashboardApp, campaign: Campaign, m: MediaItem, dis: str, r
       {remove}</div>"""
 
 
-def _files_panel(app: DashboardApp, campaign: Campaign, locked: bool, kept: dict[str, str]) -> str:
+def _import_picker(origin: Origin, dis: str) -> str:
+    """The images an origin offers, each with a tick box. A Hub post is Galaxy's own, so its images start ticked;
+    anything from outside starts unticked and needs the republish box before Import does anything."""
+    cells = []
+    for c in origin.candidates:
+        over = 0 < MAX_IMAGE_BYTES < c.size
+        key = html.escape(c.key)
+        # No thumbnail: the page's img-src is 'self', and these are not on this server yet. A link instead,
+        # so nothing is fetched until someone asks for it.
+        shot = (
+            f'<a href="{html.escape(c.preview)}" target="_blank" rel="noopener noreferrer">Open it in a new tab</a>'
+            if c.preview
+            else '<span class="muted">Inside the document: no preview until it is imported.</span>'
+        )
+        facts = " · ".join(f for f in (c.detail, "too large to post" if over else "") if f)
+        cells.append(
+            f'<div class="img"><div class="muted">{html.escape(c.name)}{" · " + facts if facts else ""}</div>'
+            f"<div>{shot}</div>"
+            + (f'<div class="muted">Alt text: {html.escape(c.alt)}</div>' if c.alt else "")
+            + f'<label><input type="checkbox" name="pick" value="{key}"'
+            + ("" if origin.external or over else " checked")
+            + f'{" disabled" if over else dis}> Import this one</label></div>'
+        )
+    warn = ""
+    if origin.external:
+        warn = (
+            '<div class="banner">These images come from outside the Galaxy Project. Importing them publishes them '
+            "in a Galaxy Hub pull request and on the social accounts, so check first that whoever made them allows "
+            "that, and credit them in the post.</div>"
+            '<label><input type="checkbox" name="import_ok" value="1"' + dis + "> "
+            "These images may be republished by the Galaxy Project.</label>"
+        )
+    return f"""<div class="files-sub" id="import"><b>Images from {html.escape(origin.label)}</b>
+    <span class="muted">Nothing is in the campaign yet. Tick the ones to bring in; alt text comes with them where
+    their origin wrote some, and the AI drafts the rest.</span>
+    {warn}<div class="grid">{"".join(cells)}</div>
+    <input type="hidden" name="import_ref" value="{html.escape(origin.ref)}">
+    <div class="row"><button type="submit" name="action" value="import-images" class="small btn-go"{dis}>Import
+      picked images</button>
+      <button type="submit" name="action" value="save" class="small"{dis} formnovalidate>Cancel</button></div></div>"""
+
+
+def _files_panel(
+    app: DashboardApp, campaign: Campaign, locked: bool, kept: dict[str, str], importing: Origin | None = None
+) -> str:
     """Everything the team adds to a campaign: images for the posts, and documents and web pages the AI reads."""
     open_ = bool(_pending(campaign))
     dis, ro = (" disabled", " readonly") if locked else ("", "")
@@ -1557,9 +1611,18 @@ def _files_panel(app: DashboardApp, campaign: Campaign, locked: bool, kept: dict
       <span class="muted">Images: PNG, JPEG or GIF, up to {MAX_IMAGE_BYTES // (1024 * 1024)} MB each and
       {MAX_CAMPAIGN_IMAGES} in all. Documents: PDF, Word (.docx), text or Markdown, up to
       {MAX_SOURCE_BYTES // (1024 * 1024)} MB each; {MAX_SOURCE_FILES} documents and {MAX_SOURCE_LINKS} web pages in
-      all.</span></div></div>"""
+      all.</span></div>
+    <div class="row"><input type="text" name="import_find" value="{html.escape(kept.get("import_find", ""))}"
+      placeholder="Or bring in images already published: a Galaxy Hub news address or post folder, a web page, or one image"
+      aria-label="Import images from"{ro}>
+      <button type="submit" name="action" value="find-images" class="small"{dis} formnovalidate>Find images</button>
+      </div>
+    <div class="row"><span class="muted">A merged Hub news post is read from the local checkout and keeps the alt
+      text the post gave it. Anything else is shown first and imported only after you confirm it may be
+      republished.</span></div></div>"""
     if not upload and not campaign.images and not campaign.sources:
         return ""
+    picker = _import_picker(importing, dis) if importing else ""
     images = ""
     if campaign.images:
         cells = "".join(_image_cell(app, campaign, m, dis, ro, kept) for m in campaign.images)
@@ -1573,7 +1636,7 @@ def _files_panel(app: DashboardApp, campaign: Campaign, locked: bool, kept: dict
       <ul>{_source_rows(app, campaign, open_, dis)}</ul></div>"""
     return f"""<div class="panel" id="files"><b>Files</b> <span class="muted">Images for the posts, plus documents and web
     pages the AI reads for the details. Say in the chat which image goes where, or click its channels.</span>
-    {upload}{images}{docs}</div>"""
+    {upload}{picker}{images}{docs}</div>"""
 
 
 def _author_picker(authors: str, readonly: bool = False) -> str:
@@ -2098,8 +2161,10 @@ def render_campaign(
     viewer: Viewer,
     messages: list[tuple[str, str]] | None = None,
     kept: dict[str, str] | None = None,
+    importing: Origin | None = None,
 ) -> str:
-    """`kept`: the user's refused edits (field name -> text), put back into the form instead of the saved text."""
+    """`kept`: the user's refused edits (field name -> text), put back into the form instead of the saved text.
+    `importing`: images an origin offers, for the picker in Files; none are in the campaign yet."""
     slug = html.escape(campaign.slug)
     state = campaign_state(campaign)
     kept = kept or {}
@@ -2209,7 +2274,7 @@ def render_campaign(
   <input type="hidden" name="version" value="{campaign_version(campaign)}">
   {authors_panel}
   {_video_panel(app, campaign, locked, kept)}
-  {_files_panel(app, campaign, locked, kept)}
+  {_files_panel(app, campaign, locked, kept, importing)}
   {_render_chat(campaign, locked, kept.get("chat_message", ""), elapsed)}
   {cards}
   <div class="actions">{f'<div class="job-bar">{_job_status(campaign.busy or "", elapsed)}</div>' if busy else ""}{"".join(buttons)}</div>
@@ -2438,9 +2503,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         messages: list[tuple[str, str]],
         status: int = 200,
         kept: dict[str, str] | None = None,
+        importing: Origin | None = None,
     ) -> None:
         messages = self.app.pop_flash(viewer.session.token, campaign.slug, keep=bool(campaign.busy)) + messages
-        self._send_html(render_campaign(self.app, campaign, viewer, messages, kept), status)
+        self._send_html(render_campaign(self.app, campaign, viewer, messages, kept, importing), status)
 
     # -- routes ------------------------------------------------------------
 
@@ -2751,6 +2817,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         console.print(f"[cyan]{escape(viewer.user)}[/cyan] new campaign {campaign.slug}: {escape(prompt[:80])!r}")
         self._redirect(f"/c/{campaign.slug}")
 
+    def _find_images(self, slug: str, ref: str) -> tuple[Origin | None, str | None]:
+        """What a reference offers a campaign, resolved outside the lock (it fetches pages and reads documents).
+        Returns (origin, why not)."""
+        try:
+            campaign = Campaign.load_slug(slug, self.app.campaigns_dir)
+            return find_campaign_images(campaign, ref, self.app.campaigns_dir), None
+        except FileNotFoundError:
+            return None, "Campaign not found."
+        except (ImportProblem, OSError) as exc:
+            return None, str(exc)
+
     def _read_campaign_sources(
         self, slug: str, files: list[tuple[str, bytes]], links: list[str]
     ) -> tuple[list[Extracted], str | None]:
@@ -2780,6 +2857,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
         location = f"/c/{slug}"
         uploads, files, links, v_uploads = split_uploads(form)
         sources, source_error = self._read_campaign_sources(slug, files, links) if files or links else ([], None)
+        # Finding images fetches a page or reads a document: do it before the lock, like the sources above
+        want_images = action.startswith("find-images") or action == "import-images"
+        # "find-images:<ref>" is a button on one document; plain "find-images" takes what was typed; the picker
+        # that comes back carries the reference it was built from, so the pick is matched against the same images
+        import_ref = action.partition(":")[2] or (
+            form.get("import_ref") if action == "import-images" else form.get("import_find")
+        )
+        origin, origin_error = self._find_images(slug, import_ref) if want_images else (None, None)
+        show_picker: Origin | None = None
 
         with app.lock:
             try:
@@ -2842,6 +2928,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             dirty, edit_notes = apply_form_edits(campaign, form, user)
             notes += edit_notes
             added: list[str] = []
+            imported_alt: list[str] = []
             for up in uploads:
                 try:
                     added.append(add_image(campaign, up.filename, up.data, user, app.campaigns_dir).name)
@@ -2874,7 +2961,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     campaign.log(user, "added source", add_source(campaign, src, user, app.campaigns_dir).label)
             dirty = dirty or bool(added) or bool(added_vassets) or bool(sources and not (source_error or room))
 
-            if action == "chat":
+            if action.startswith("find-images"):
+                if origin_error:
+                    notes.append(("error", origin_error))
+                else:
+                    show_picker = origin
+                location += "#files"
+            elif action == "import-images":
+                picked = form.getlist("pick")
+                if origin_error:
+                    notes.append(("error", origin_error))
+                elif not picked:
+                    notes.append(("error", "Tick at least one image to import."))
+                    show_picker = origin
+                elif origin is not None and origin.external and not form.get("import_ok"):
+                    notes.append((
+                        "error",
+                        "Nothing was imported: say these images may be republished by the Galaxy Project first.",
+                    ))
+                    show_picker = origin
+                elif origin is not None:
+                    try:
+                        names, refused = import_images(campaign, origin, picked, user, app.campaigns_dir)
+                    except ImportProblem as exc:
+                        names, refused = [], [str(exc)]
+                    notes += [("error", r) for r in refused]
+                    if names:
+                        dirty = True
+                        imported_alt += [n for n in names if not ((m := campaign.image(n)) and m.alt_text)]
+                        kept_alt = len(names) - len(imported_alt)
+                        notes.append((
+                            "info",
+                            f"Imported {len(names)} image{'' if len(names) == 1 else 's'} from {origin.label}"
+                            + (f" ({kept_alt} with alt text from there)" if kept_alt else "")
+                            + ". They are on no channel yet: click a channel under one, or ask the AI in the chat.",
+                        ))
+                location += "#files"
+            elif action == "chat":
                 message = form.get("chat_message").strip()
                 if not message:
                     notes.append(("error", "Type a message for the AI first."))
@@ -2960,11 +3083,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             if dirty:
                 campaign.save(app.campaigns_dir)
-            if added:  # before a chat turn: the AI picks images by what they show
-                steps = [("Drafting alt text…", _alt_step(app, added)), *steps]
+            # Before a chat turn: the AI picks images by what they show. An import that brought its own alt
+            # text keeps it, so only the rest go to the AI.
+            if added or imported_alt:
+                steps = [("Drafting alt text…", _alt_step(app, added + imported_alt)), *steps]
             if steps:
                 app.start_job(slug, steps[0][0], _chain(app, steps))
 
+        if show_picker is not None:
+            campaign = Campaign.load_slug(slug, app.campaigns_dir)
+            return self._send_campaign(campaign, viewer, notes, 200, importing=show_picker)
         if blocked:
             campaign = Campaign.load_slug(slug, app.campaigns_dir)
             heading = "Not published yet:" if action == "approve" else "Not retried yet:"

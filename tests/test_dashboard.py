@@ -17,6 +17,7 @@ import yaml
 from conftest import REPO, png_bytes, wait_for
 
 from outreach_studio import auth, notify, web
+from outreach_studio import image_import as image_import_mod
 from outreach_studio import campaign as campaign_mod
 from outreach_studio.campaign import (
     Campaign,
@@ -1709,3 +1710,104 @@ def test_serve_allow_unconfigured_oauth_starts_cleanly(cfg, tmp_path, monkeypatc
     # --allow-unconfigured-oauth starts cleanly (login page serves 200, /auth/github serves 503 setup banner)
     monkeypatch.setattr(web.DashboardServer, "serve_forever", lambda self, poll_interval=0.5: (_ for _ in ()).throw(KeyboardInterrupt()))
     assert web.serve(cfg, port=0, campaigns_dir=cdir, allow_unconfigured_oauth=True) == 0
+
+
+# ---------------------------------------------------------------------------
+# Importing images from somewhere other than an upload
+# ---------------------------------------------------------------------------
+
+
+def _hub_with_post(tmp_path, monkeypatch) -> None:
+    """A Galaxy Hub checkout holding one merged news post with two images, one of them with alt text."""
+    post = tmp_path / "hub" / "content" / "news" / "2026" / "2026-10-21-ibsb2026"
+    post.mkdir(parents=True)
+    (post / "index.md").write_text('# IBSB\n\n![View of Jena](./jena.png)\n\n![](./plain.png)\n', encoding="utf-8")
+    (post / "jena.png").write_bytes(png_bytes(800, 600))
+    (post / "plain.png").write_bytes(png_bytes(640, 480))
+    monkeypatch.setattr(galaxy_hub, "DEFAULT_HUB_LOCAL_PATH", tmp_path / "hub")
+
+
+def test_images_are_imported_from_a_merged_hub_post(studio, tmp_path, monkeypatch) -> None:
+    _hub_with_post(tmp_path, monkeypatch)
+    c = studio.login()
+    camp = studio.make("galaxy_hub,linkedin_1")
+
+    # Find them: nothing is in the campaign yet, the page just shows what the post has
+    r = studio.submit(c, camp.slug, "find-images", set={"import_find": "2026-10-21-ibsb2026"})
+    assert r.status_code == 200
+    assert "Images from Galaxy Hub news post 2026-10-21-ibsb2026" in r.text
+    assert "jena.png" in r.text and "Alt text: View of Jena" in r.text
+    assert studio.load(camp.slug).images == []
+    # Galaxy's own post: no republish box, and both images start ticked
+    assert "may be republished by the Galaxy Project" not in r.text
+    assert r.text.count('name="pick"') == 2 and r.text.count('name="pick" value="jena.png" checked') == 1
+
+    # Import them, with what the browser would send back from that picker
+    r = studio.submit(c, camp.slug, "import-images", page=r.text)
+    assert r.status_code == 303 and r.headers["location"].endswith("#files")
+    saved = studio.wait_idle(camp.slug)
+    assert [m.name for m in saved.images] == ["jena.png", "plain.png"]
+    assert (images_dir(camp.slug, studio.cdir) / "jena.png").read_bytes() == png_bytes(800, 600)
+    # the alt text the post wrote comes across; the bare one is drafted by the AI, and neither is confirmed
+    assert saved.image("jena.png").alt_text == "View of Jena"
+    assert saved.image("plain.png").alt_text and not saved.image("plain.png").alt_confirmed
+    # they are on no channel: someone clicks one, or asks the AI
+    assert [i.images for i in saved.items.values()] == [[], []]
+    page = studio.page(c, camp.slug)
+    assert "Imported 2 images" in page and "1 with alt text from there" in page
+    studio.submit(c, camp.slug, "use:linkedin_1:jena.png", page)
+    assert studio.load(camp.slug).items["linkedin_1"].images == ["jena.png"]
+
+
+def test_importing_from_outside_galaxy_needs_a_second_yes(studio, tmp_path, monkeypatch) -> None:
+    page_html = '<html><body><img src="/figure.png" alt="A workflow"></body></html>'
+    from outreach_studio import sources as sources_mod
+
+    monkeypatch.setattr(sources_mod, "_addresses", lambda host, port: ["93.184.216.34"])
+    real_fetch = sources_mod.fetch
+    answers = {
+        "https://news.example.org/post": httpx.Response(200, html=page_html),
+        "https://news.example.org/figure.png": httpx.Response(
+            200, content=png_bytes(900, 600), headers={"content-type": "image/png"}
+        ),
+    }
+    transport = httpx.MockTransport(lambda rq: answers.get(str(rq.url), httpx.Response(404)))
+    monkeypatch.setattr(
+        sources_mod, "fetch", lambda url, t=None, max_bytes=sources_mod.MAX_SOURCE_BYTES: real_fetch(url, transport, max_bytes)
+    )
+    monkeypatch.setattr(image_import_mod, "fetch", sources_mod.fetch)
+
+    c = studio.login()
+    camp = studio.make("linkedin_1")
+    r = studio.submit(c, camp.slug, "find-images", set={"import_find": "https://news.example.org/post"})
+    assert r.status_code == 200 and "Images from web page news.example.org" in r.text
+    # Off by default: the box is unticked and the republish warning is there
+    assert "These images come from outside the Galaxy Project" in r.text
+    assert 'name="pick" value="https://news.example.org/figure.png"' in r.text
+    assert "checked" not in r.text.split('name="pick"')[1].split(">")[0]
+
+    # Ticking an image but not the republish box imports nothing
+    picked = [("pick", "https://news.example.org/figure.png")]
+    r = studio.submit(c, camp.slug, "import-images", page=r.text, add=picked)
+    assert r.status_code == 200 and "say these images may be republished" in r.text
+    assert studio.load(camp.slug).images == []
+
+    # With both, it comes in and keeps the alt text the page gave it
+    r = studio.submit(c, camp.slug, "import-images", page=r.text, add=picked + [("import_ok", "1")])
+    assert r.status_code == 303
+    saved = studio.wait_idle(camp.slug)
+    assert [m.name for m in saved.images] == ["figure.png"]
+    assert saved.image("figure.png").alt_text == "A workflow"
+
+
+def test_a_reference_that_goes_nowhere_says_so_and_changes_nothing(studio, tmp_path, monkeypatch) -> None:
+    _hub_with_post(tmp_path, monkeypatch)
+    c = studio.login()
+    camp = studio.make("linkedin_1")
+    # A near miss and a reference that is neither an address nor a folder: both come back as a note on the page
+    r = studio.submit(c, camp.slug, "find-images", set={"import_find": "2026-10-21-ibsb-2026"})
+    assert r.status_code == 303 and r.headers["location"].endswith("#files")
+    assert "Did you mean 2026-10-21-ibsb2026" in studio.page(c, camp.slug)
+    studio.submit(c, camp.slug, "find-images", set={"import_find": "yesterday's post"})
+    assert "use a Galaxy Hub news address" in studio.page(c, camp.slug)
+    assert studio.load(camp.slug).images == []
