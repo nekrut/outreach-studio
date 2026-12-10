@@ -1811,3 +1811,65 @@ def test_a_reference_that_goes_nowhere_says_so_and_changes_nothing(studio, tmp_p
     studio.submit(c, camp.slug, "find-images", set={"import_find": "yesterday's post"})
     assert "use a Galaxy Hub news address" in studio.page(c, camp.slug)
     assert studio.load(camp.slug).images == []
+
+
+def test_the_hub_import_box_brings_a_posts_images_in_before_drafting(studio, tmp_path, monkeypatch) -> None:
+    """The prompt names a merged post and the box is ticked: its images are in Files, with their alt text,
+    before the AI writes a word, so the drafts can place them."""
+    _hub_with_post(tmp_path, monkeypatch)
+    seen = {}
+    real_generate = campaign_mod.generate_posts
+
+    def spy(*args, images=None, **kw):
+        seen["images"] = [(i.name, i.alt) for i in images or []]
+        return real_generate(*args, images=images, **kw)
+
+    monkeypatch.setattr(campaign_mod, "generate_posts", spy)
+    c = studio.login()
+    index = c.get("/").text
+    # off by default
+    assert 'name="import_hub_images" value="1">' in index
+    data = {
+        "csrf": csrf_of(index),
+        "prompt": "take a look at https://galaxyproject.org/news/2026-10-21-ibsb2026/ and craft posts; "
+        "pull images from the news item to include in posts",
+        "accounts": ["linkedin_1"],
+        "authors": "",
+        "import_hub_images": "1",
+    }
+    r = c.post("/new", data=data, files=[("file:files", ("", b"", "application/octet-stream"))])
+    assert r.status_code == 303, r.text[:400]
+    slug = r.headers["location"].rsplit("/", 1)[1]
+    saved = studio.wait_idle(slug)
+
+    assert [m.name for m in saved.images] == ["jena.png", "plain.png"]
+    assert saved.image("jena.png").alt_text == "View of Jena"  # straight from the post, not drafted
+    assert saved.items["linkedin_1"].images == []  # on no channel: a person or the AI places them
+    # the AI was told what it had to work with, before writing
+    assert seen["images"] == [("jena.png", "View of Jena"), ("plain.png", saved.image("plain.png").alt_text)]
+    assert any("Imported 2 image(s) from Galaxy Hub" in m.text for m in saved.chat)
+
+
+def test_the_hub_import_box_does_nothing_when_no_post_is_named(studio, tmp_path, monkeypatch) -> None:
+    _hub_with_post(tmp_path, monkeypatch)
+    c = studio.login()
+    index = c.get("/").text
+    data = {"csrf": csrf_of(index), "prompt": "Announce the new release", "accounts": ["linkedin_1"],
+            "authors": "", "import_hub_images": "1"}
+    r = c.post("/new", data=data, files=[("file:files", ("", b"", "application/octet-stream"))])
+    slug = r.headers["location"].rsplit("/", 1)[1]
+    saved = studio.wait_idle(slug)
+    assert saved.images == []
+    assert any("No Galaxy Hub news post named in the prompt" in m.text for m in saved.chat)
+
+
+def test_unticked_the_hub_import_box_leaves_the_prompt_alone(studio, tmp_path, monkeypatch) -> None:
+    _hub_with_post(tmp_path, monkeypatch)
+    c = studio.login()
+    index = c.get("/").text
+    data = {"csrf": csrf_of(index), "prompt": "see https://galaxyproject.org/news/2026-10-21-ibsb2026/",
+            "accounts": ["linkedin_1"], "authors": ""}
+    r = c.post("/new", data=data, files=[("file:files", ("", b"", "application/octet-stream"))])
+    slug = r.headers["location"].rsplit("/", 1)[1]
+    saved = studio.wait_idle(slug)
+    assert saved.images == [] and not any("Imported" in m.text for m in saved.chat)

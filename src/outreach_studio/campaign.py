@@ -875,6 +875,52 @@ def find_campaign_images(
     )
 
 
+# A Hub news post named in prose: its address, or a bare post folder like 2026-10-14-tabicl
+_HUB_NEWS_IN_TEXT = re.compile(
+    r"https?://\S*?galaxyproject\.org/news/[^\s)>\"']+|(?<![\w-])\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9-]*",
+    re.IGNORECASE,
+)
+MAX_HUB_IMPORT_POSTS = 3
+
+
+def hub_news_refs(texts: list[str]) -> list[str]:
+    """The Galaxy Hub news posts named anywhere in some free text, in the order they appear."""
+    found: list[str] = []
+    for text in texts:
+        for match in _HUB_NEWS_IN_TEXT.findall(text or ""):
+            ref = match.rstrip(".,;:!?)")
+            if ref and ref not in found:
+                found.append(ref)
+    return found[:MAX_HUB_IMPORT_POSTS]
+
+
+def import_hub_images_from_text(
+    campaign: Campaign,
+    texts: list[str],
+    user: str | None,
+    campaigns_dir: Path = CAMPAIGNS_DIR,
+    hub_path: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """Every image of the Hub news posts named in `texts`, into the campaign's Files, on no channel. Only a Hub
+    post is ever taken this way: those are the project's own, which is why this needs no republish confirmation.
+    Returns (names added, what to tell the team)."""
+    refs = hub_news_refs(texts)
+    if not refs:
+        return [], ["No Galaxy Hub news post named in the prompt or the link, so no images were imported."]
+    added: list[str] = []
+    problems: list[str] = []
+    for ref in refs:
+        try:
+            origin = hub_post_images(ref, hub_path or _galaxy_hub.DEFAULT_HUB_LOCAL_PATH)
+        except ImportProblem as exc:
+            problems.append(str(exc))
+            continue
+        names, refused = import_images(campaign, origin, [c.key for c in origin.candidates], user, campaigns_dir)
+        added += names
+        problems += refused
+    return added, problems
+
+
 def import_images(
     campaign: Campaign,
     origin: Origin,

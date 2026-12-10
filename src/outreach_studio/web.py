@@ -48,6 +48,7 @@ from outreach_studio.campaign import (
     find_campaign_images,
     hub_authorship,
     image_upload_problems,
+    import_hub_images_from_text,
     import_images,
     images_dir,
     item_length,
@@ -1704,6 +1705,7 @@ def render_index(
     video_title = form.get("video_title") if form else ""
     video_series_url = form.get("video_series_url") if form else ""
     source_urls = form.get("source_urls") if form else ""
+    import_hub = bool(form.get("import_hub_images")) if form else False
     hub_id = {a[0].lower(): a[0] for a in hub_authors()}.get(viewer.user.lower(), viewer.user)
     authors = form.get("authors") if form else hub_id  # GitHub logins ignore case, Hub IDs do not
 
@@ -1738,6 +1740,10 @@ def render_index(
     <input type="hidden" name="csrf" value="{html.escape(viewer.csrf)}">
     <textarea name="prompt" rows="5" required placeholder="What should we announce? Paste the key facts, links, people to credit…">{html.escape(prompt)}</textarea>
     <p><input type="url" name="url" placeholder="Link to put in the posts (optional)" value="{html.escape(url)}"></p>
+    <label class="field"><input type="checkbox" name="import_hub_images" value="1"{" checked" if import_hub else ""}>
+      Import images from any Galaxy Hub news post named above <span class="muted">— read from the local Hub
+      checkout, with the alt text the post wrote. They land in Files, on no channel, before the drafts are
+      written, so the prompt can say where they go.</span></label>
     <div class="field sources-in"><span class="muted field-hint">Files (optional): images for the posts, and documents
       and web pages the AI reads for the details, e.g. a conference program. Your prompt says what to write about and
       which image goes where; images it doesn't mention wait in Files. Documents are never published.</span>
@@ -2811,7 +2817,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 video_thumbnail=thumb_tuple,
                 video_uploads=v_uploads,
             )
-            steps = [("Drafting alt text…", _alt_step(app, [m.name for m in campaign.images]))] if images else []
+            if form.get("import_hub_images"):
+                # Before the drafts are written, so the AI is told what the images show and can place them
+                imported, problems = import_hub_images_from_text(
+                    campaign, [prompt, url], viewer.user, app.campaigns_dir
+                )
+                if imported:
+                    campaign.chat.append(ChatMessage(
+                        user="system",
+                        role="system",
+                        text=f"Imported {len(imported)} image(s) from Galaxy Hub: {', '.join(imported)}. "
+                        "They are in Files on no channel; say in the chat where each one goes.",
+                    ))
+                for problem in problems:
+                    campaign.chat.append(ChatMessage(user="system", role="system", text=problem))
+                campaign.save(app.campaigns_dir)
+            # An imported image keeps the alt text its post wrote; only the rest need the AI
+            alt_needed = [m.name for m in campaign.images if not m.alt_text]
+            first = "Drafting alt text…" if alt_needed else "Generating drafts…"
+            if campaign.busy != first:
+                campaign.busy = first
+                campaign.save(app.campaigns_dir)
+            steps = [("Drafting alt text…", _alt_step(app, alt_needed))] if alt_needed else []
             steps.append(("Generating drafts…", _fill_step(app, accounts, viewer.user)))
             app.start_job(campaign.slug, first, _chain(app, steps))
         console.print(f"[cyan]{escape(viewer.user)}[/cyan] new campaign {campaign.slug}: {escape(prompt[:80])!r}")
