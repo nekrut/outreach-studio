@@ -90,6 +90,22 @@ def test_a_merged_hub_post_gives_its_images_and_the_alt_text_it_wrote(tmp_path) 
     assert collect(origin, ["jena.jpg"])[0].data == JPEG
 
 
+def test_a_hub_post_that_keeps_its_images_in_a_subfolder(tmp_path) -> None:
+    """About one news post in fourteen puts its figures in images/ instead of beside index.md."""
+    hub = make_hub(tmp_path, "2026-10-14-tabicl", "![A confusion matrix](./images/confusion.png)\n", {})
+    post = hub / "content" / "news" / "2026" / "2026-10-14-tabicl"
+    (post / "images").mkdir()
+    (post / "images" / "confusion.png").write_bytes(png_bytes(875, 875))
+    origin = hub_post_images("https://galaxyproject.org/news/2026-10-14-tabicl/", hub)
+    candidate = origin.candidates[0]
+    # the key keeps the path inside the post, the file is stored under its own name, and the preview is the
+    # address the built Hub serves it from
+    assert candidate.key == "images/confusion.png" and candidate.name == "confusion.png"
+    assert candidate.alt == "A confusion matrix"
+    assert candidate.preview == "https://galaxyproject.org/images/news/2026-10-14-tabicl/images/confusion.png"
+    assert collect(origin, ["images/confusion.png"])[0].data == png_bytes(875, 875)
+
+
 def test_a_hub_post_that_is_not_there_says_what_to_try(tmp_path) -> None:
     hub = make_hub(tmp_path, "2026-10-21-ibsb2026", INDEX, {"jena.jpg": JPEG})
     with pytest.raises(ImportProblem, match="Did you mean 2026-10-21-ibsb2026"):

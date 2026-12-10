@@ -115,22 +115,25 @@ def hub_post_images(ref: str, hub_path: Path) -> Origin:
     folder = hub_post_folder(ref, hub_path)
     alts = hub_post_alt_text(folder)
     candidates = []
-    for path in sorted(folder.iterdir()):
-        if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+    for path in _post_files(folder):
+        if path.suffix.lower() not in IMAGE_SUFFIXES:
             continue
+        # Most posts keep their images beside index.md, some in an images/ folder: the key, and the address the
+        # built Hub serves them from, both keep that path
+        relative = path.relative_to(folder).as_posix()
         candidates.append(
             Candidate(
-                key=path.name,
+                key=relative,
                 name=path.name,
                 alt=alts.get(path.name, ""),
                 detail=_size_label(path.stat().st_size, path.read_bytes()),
                 size=path.stat().st_size,
                 # The built Hub serves a post's images from /images/news/<folder>/, not from the post's own address
-                preview=f"{HUB_IMAGE_BASE}/{folder.name}/{urllib.parse.quote(path.name)}",
+                preview=f"{HUB_IMAGE_BASE}/{folder.name}/{urllib.parse.quote(relative)}",
             )
         )
     if not candidates:
-        svg = any(p.suffix.lower() == ".svg" for p in folder.iterdir() if p.is_file())
+        svg = any(p.suffix.lower() == ".svg" for p in _post_files(folder))
         extra = " It has SVG images, which posts cannot carry; export them as PNG and upload those." if svg else ""
         raise ImportProblem(f"{folder.name} has no PNG, JPEG or GIF images.{extra}")
     return Origin(
@@ -141,6 +144,11 @@ def hub_post_images(ref: str, hub_path: Path) -> Origin:
         candidates=candidates[:MAX_CANDIDATES],
         base=folder,
     )
+
+
+def _post_files(folder: Path) -> list[Path]:
+    """Every file of a news post, its images/ folder included, in a settled order."""
+    return sorted(p for p in folder.rglob("*") if p.is_file() and not any(part.startswith(".") for part in p.parts))
 
 
 def hub_post_alt_text(folder: Path) -> dict[str, str]:
