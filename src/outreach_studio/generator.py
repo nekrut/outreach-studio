@@ -29,6 +29,10 @@ from outreach_studio.publishers.twitter import x_weighted_length
 DEFAULT_CLI_MODEL = "opus"
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 DEFAULT_AGY_MODEL = "gemini-4-hydrogen-high"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+# A call worth making again: the provider is busy or the connection dropped, not a bad request
+_RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+DEFAULT_LLM_RETRIES = 4
 DEFAULT_AGY_EFFORT = "high"
 AGY_TIMEOUT_SECONDS = 3600  # the agy pipeline runs four Gemini agents in a row at high effort
 AGY_IMAGE_TIMEOUT_SECONDS = 180  # single-turn vision call for image alt text
@@ -757,7 +761,7 @@ def _call_gemini(
     model: str | None,
     image: tuple[bytes, str] | None = None,
 ) -> str:
-    model_name = model or "gemini-2.5-flash"
+    model_name = model or DEFAULT_GEMINI_MODEL
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
     parts: list[dict] = []
     if image is not None:
@@ -818,6 +822,62 @@ def _agy_sources(work: Path, sources: list[SourceDoc]) -> str:
     )
 
 
+def _api_error_message(response: httpx.Response) -> str:
+    """The provider's own words for a failed call. Not str(exc), which carries the request URL."""
+    try:
+        data = response.json()
+    except ValueError:
+        return ""
+    error = data.get("error") if isinstance(data, dict) else None
+    text = (error.get("message") or error.get("type") or "") if isinstance(error, dict) else str(error or "")
+    return " ".join(str(text).split())[:200]
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """How long the provider asked us to wait: Retry-After, or Google's RetryInfo detail."""
+    header = response.headers.get("retry-after", "").strip()
+    if header.isdigit():
+        return float(header)
+    try:
+        details = response.json().get("error", {}).get("details", [])
+    except (ValueError, AttributeError):
+        return None
+    for detail in details if isinstance(details, list) else []:
+        delay = str(detail.get("retryDelay") or "") if isinstance(detail, dict) else ""
+        if delay.endswith("s") and delay[:-1].replace(".", "", 1).isdigit():
+            return float(delay[:-1])
+    return None
+
+
+def _with_retries(call: Callable[[], str], provider: str) -> str:
+    """Make an API call again when the provider is briefly unavailable. Capacity on the free tiers comes and
+    goes, and one 503 or dropped connection should not lose a whole set of drafts. OUTREACH_LLM_RETRIES sets how
+    many tries in all (default 4; 1 turns this off)."""
+    try:
+        attempts = max(1, int(os.getenv("OUTREACH_LLM_RETRIES") or DEFAULT_LLM_RETRIES))
+    except ValueError:
+        attempts = DEFAULT_LLM_RETRIES
+    delay = 2.0
+    for n in range(1, attempts + 1):
+        try:
+            return call()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in _RETRY_STATUSES or n == attempts:
+                raise
+            message = _api_error_message(exc.response)
+            why = f"HTTP {exc.response.status_code}" + (f" ({message})" if message else "")
+            wait = _retry_after(exc.response) or delay
+        except httpx.TransportError as exc:
+            if n == attempts:
+                raise
+            why, wait = type(exc).__name__, delay
+        wait = min(wait, 60.0)
+        _report(f"{provider} is busy ({why}); trying again in {wait:.0f}s — try {n + 1} of {attempts}")
+        time.sleep(wait)
+        delay = min(delay * 2, 30.0)
+    raise LLMError(f"{provider} API request failed after {attempts} tries")
+
+
 def _complete(
     system_prompt: str,
     user_prompt: str,
@@ -853,16 +913,24 @@ def _complete(
                     return _call_agy(system_prompt, user_prompt, model_override, effort, sources, image=image)
                 return _call_agy(system_prompt, user_prompt, model_override, effort, sources)
             if provider == "anthropic":
-                return _call_anthropic(system_prompt, user_prompt, anthropic_key, model_override)
+                return _with_retries(
+                    lambda: _call_anthropic(system_prompt, user_prompt, anthropic_key, model_override), provider
+                )
             if provider == "openai":
-                return _call_openai(system_prompt, user_prompt, openai_key, model_override)
+                return _with_retries(
+                    lambda: _call_openai(system_prompt, user_prompt, openai_key, model_override), provider
+                )
             if provider == "gemini":
-                if image is not None:
-                    return _call_gemini(system_prompt, user_prompt, gemini_key, model_override, image=image)
-                return _call_gemini(system_prompt, user_prompt, gemini_key, model_override)
+                return _with_retries(
+                    lambda: _call_gemini(system_prompt, user_prompt, gemini_key, model_override, image=image), provider
+                )
     except httpx.HTTPStatusError as exc:
         # Not str(exc): it contains the request URL. Errors reach the campaign chat, its JSON and Slack.
-        raise LLMError(f"{provider} API request failed: HTTP {exc.response.status_code}") from exc
+        # The provider's own message does not, and it names the model and what to do about it.
+        detail = _api_error_message(exc.response)
+        raise LLMError(
+            f"{provider} API request failed: HTTP {exc.response.status_code}" + (f" — {detail}" if detail else "")
+        ) from exc
     except httpx.HTTPError as exc:
         raise LLMError(f"{provider} API request failed: {exc}") from exc
     raise LLMError(f"Unknown OUTREACH_LLM_PROVIDER '{provider}'")
