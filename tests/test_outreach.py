@@ -826,6 +826,22 @@ def test_galaxy_social_batch_shares_one_pr(fake_repo, cfg, tmp_path) -> None:
     assert "`bluesky-galaxyproject`" in pr["body"] and "Mastodon" in pr["body"] and "1 image" in pr["body"]
 
 
+def test_galaxy_social_branch_does_not_repeat_the_campaign_date(fake_repo, cfg) -> None:
+    posts = [
+        social_pub.SocialPost(account=cfg.accounts["linkedin_2"], content="A"),
+        social_pub.SocialPost(account=_social(cfg, id="gs_bluesky", name="Bluesky"), content="B"),
+    ]
+    social_pub.publish_galaxy_social_batch(posts, label="2026-12-10-tabicl-on-galaxy-europe-193445")
+    repo = fake_repo.instances[0]
+    branch = repo.branches[0]
+    # the stem already opens with the publish date: the campaign slug must not bring a second one
+    assert branch.startswith("outreach/") and "2026-12-10" not in branch
+    assert "tabicl" in branch
+    for path in repo.files:
+        assert "2026-12-10" not in path
+    assert all("tabicl" in path for path in repo.files if path.endswith(".md"))
+
+
 def test_galaxy_social_batch_dry_run_touches_nothing(fake_repo, cfg) -> None:
     posts = [
         social_pub.SocialPost(account=cfg.accounts["linkedin_2"], content="A"),
@@ -897,7 +913,9 @@ def test_publish_campaign_shares_one_galaxy_social_pr(fake_repo, cfg, cdir, monk
     assert len(fake_repo.instances) == 2
     batched, alone = fake_repo.instances
     assert len([p for p in batched.files if p.endswith(".md")]) == 3
-    assert len(batched.prs) == 1 and c.slug in batched.branches[0]
+    # the campaign names the branch, without repeating the date its slug opens with
+    assert len(batched.prs) == 1
+    assert c.slug.split("-", 3)[3][:20] in batched.branches[0] and batched.branches[0].count(c.slug[:10]) == 1
     assert len([p for p in alone.files if p.endswith(".md")]) == 1
     assert len(alone.prs) == 1
 

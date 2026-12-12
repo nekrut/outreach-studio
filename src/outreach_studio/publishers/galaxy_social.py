@@ -49,8 +49,17 @@ def format_galaxy_social_markdown(content: str, media: list[str], images: list[t
     return text
 
 
+_LEADING_DATE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}[-_ ]+")
+
+
 def _slug(text: str, limit: int = 32) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:limit].strip("-")
+
+
+def _branch_words(label: str, fallback: str) -> str:
+    """Words for the branch and file names. A campaign slug opens with its own date, and the stem
+    already carries the publish date, so drop that leading date instead of writing it twice."""
+    return _slug(_LEADING_DATE.sub("", label)) or _slug(fallback) or "post"
 
 
 def _headline(content: str) -> str:
@@ -102,7 +111,7 @@ def publish_galaxy_social_batch(
     now = dt.datetime.now(dt.timezone.utc)
     date_str = now.strftime("%Y-%m-%d")
     # The campaign names the branch; with no label (a single post) fall back to the post's own words
-    words = _slug(label) or _slug(posts[0].content) or "post"
+    words = _branch_words(label, posts[0].content)
     stem = f"{date_str}-{now.strftime('%H%M%S')}-{words}"
     branch = f"outreach/{stem[:40]}"
     gh = GitHubRepo(repo, token)
