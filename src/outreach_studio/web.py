@@ -1614,8 +1614,8 @@ def _channel_grid(cfg: StudioConfig, picked: set[str] | None) -> str:
         rows.append(f'<tr><th scope="row">{html.escape(group)}</th>{"".join(tds)}</tr>')
     head = "".join(f'<th scope="col">{html.escape(n)}</th>' for n in networks)
     note = (
-        '<p class="muted">Bluesky, Mastodon, Matrix and the organization LinkedIn pages post through a pull request '
-        "to usegalaxy-eu/galaxy-social. Hover a box for the exact account.</p>"
+        '<p class="muted">Bluesky, Mastodon, Matrix and the organization LinkedIn pages post through one shared pull request '
+        "to usegalaxy-eu/galaxy-social, a post file each. Hover a box for the exact account.</p>"
         if any(a.platform == "galaxy_social" for a in accounts)
         else ""
     )
