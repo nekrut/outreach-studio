@@ -149,9 +149,21 @@ def docx_text(data: bytes, label: str) -> str:
     return _clean("".join(out))
 
 
-def read_url(url: str, transport: httpx.BaseTransport | None = None) -> Extracted:
-    """Fetch a web page (or a PDF or text file behind a link). Only public http(s) addresses, so a link cannot make
-    the server read its own or the local network's services."""
+@dataclass
+class Fetched:
+    """What one public http(s) address answered with."""
+
+    url: str  # the address the bytes came from, after any redirects
+    data: bytes
+    content_type: str
+    charset: str
+
+
+def fetch(
+    url: str, transport: httpx.BaseTransport | None = None, max_bytes: int = MAX_SOURCE_BYTES
+) -> Fetched:
+    """GET a public http(s) address, following redirects by hand so every hop is checked. Only public addresses,
+    so a link cannot make the server read its own or the local network's services. Raises SourceError."""
     url = url.strip()
     if not re.match(r"^https?://\S+$", url):
         raise SourceError(f"{_label(url)}: links must start with http:// or https://")
@@ -174,8 +186,8 @@ def read_url(url: str, transport: httpx.BaseTransport | None = None) -> Extracte
                     body = bytearray()
                     for chunk in r.iter_bytes():
                         body += chunk
-                        if len(body) > MAX_SOURCE_BYTES:
-                            raise SourceError(f"{url}: larger than {MAX_SOURCE_BYTES // (1024 * 1024)} MB")
+                        if len(body) > max_bytes:
+                            raise SourceError(f"{url}: larger than {max_bytes // (1024 * 1024)} MB")
                     ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
                     charset = r.charset_encoding or "utf-8"
                     break
@@ -183,7 +195,14 @@ def read_url(url: str, transport: httpx.BaseTransport | None = None) -> Extracte
                 raise SourceError(f"{url}: could not fetch it ({type(exc).__name__})") from exc
         else:
             raise SourceError(f"{url}: too many redirects")
-    data = bytes(body)
+    return Fetched(current, bytes(body), ctype, charset)
+
+
+def read_url(url: str, transport: httpx.BaseTransport | None = None) -> Extracted:
+    """Fetch a web page (or a PDF or text file behind a link) as source text for the AI."""
+    url = url.strip()
+    got = fetch(url, transport)
+    data, ctype, charset = got.data, got.content_type, got.charset
     if ctype == "application/pdf" or data[:5] == b"%PDF-":
         text, pages, scanned = pdf_text(data, url)
         return Extracted("url", url, "pdf", "application/pdf", text, data, pages=pages, scanned=scanned)

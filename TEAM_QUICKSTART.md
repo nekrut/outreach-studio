@@ -18,6 +18,7 @@ Draft Galaxy Hub news articles, social posts (LinkedIn, Bluesky, Mastodon, Matri
 
 1. **Start a campaign:** Paste facts/links on the home page, attach source documents (`.pdf`, `.docx`, `.md`, web URLs — read by AI, never published) and media, pick Galaxy Hub contributor IDs, and click **Generate drafts**.
 2. **Co-edit & refine:** Use the shared **AI chat** (`Ctrl+Enter`) or edit drafts side-by-side with live previews and character counters. Confirm alt text on every attached image.
+   - **Reusing images that are already published:** in **Files**, paste a merged Galaxy Hub news post (its address or folder name, e.g. `2026-11-10-ai4social`), a web page, or one image address, and click **Find images**. Pick the ones you want from the list. A Hub post's images carry their alt text across and start ticked; anything from outside Galaxy starts unticked and needs the republish confirmation. PDFs and Word files in Files get their own **Import images** button.
 3. **Approve & publish:** Approvers click **Approve & publish** once the pre-flight checklist is clear. X/Twitter channels remain disabled (`accounts.yaml`).
 
 ## 3. Video / Cartoon Card Support (*This Galactic Life*)

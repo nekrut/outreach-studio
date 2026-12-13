@@ -66,7 +66,7 @@ Each entry in `accounts.yaml` has:
 ## Requirements
 
 - Python 3.10+ and [uv](https://docs.astral.sh/uv/)
-- `pdftotext` (poppler-utils) for PDF sources
+- `pdftotext` and `pdfimages` (poppler-utils) for PDF sources and the figures in them
 - `gh` (GitHub CLI), logged in, for Galaxy Hub and galaxy-social PRs (or a token in `.env`)
 - `agy` (Antigravity CLI, Gemini): writes text and drafts image alt text natively (or `claude` CLI as fallback)
 - `agy` (Antigravity CLI), optional: Gemini writes the text when `OUTREACH_LLM_PROVIDER=agy`
@@ -149,8 +149,16 @@ The allowlist is `users.json` (gitignored, mode 600). Changes apply on the next 
 3. **Edit by hand:** every channel shows a preview next to its text, with a live character count (X counts URLs as 23).
 4. **Chat with the AI:** one shared thread per campaign. The AI remembers earlier turns, and any turn may change any draft; the chat shows which channels changed. With Gemini each turn runs the full four-agent pipeline, so it takes minutes, not seconds.
 5. **Images:** add them in Files (PNG/JPEG/GIF, max 5 MB, 20 per campaign). Each image shows a button per channel: click one to put the image on that channel or take it off, or tell the AI in the chat ("use the group photo on LinkedIn and the Hub"). The AI drafts alt text when an image is added, before any AI turn, so the AI knows what each image shows. The alt text is shared by every channel; a person must edit or confirm it ("Alt text checked") before approval, for images on a channel. A Hub image goes in the article as an `![alt](file)` line, at the end when added by button; move the line to place it. Typing such a line into the article puts that image on the Hub too. An image in a published post can't be removed. Campaigns from before Files had images per channel; they move into Files the first time the campaign is opened.
-6. **Approve:** the checklist lists what blocks approval (empty or too-long drafts, missing or unchecked alt text, unplaced Hub images, unknown Hub authors). Approve publishes immediately. A failed channel shows its error and a Retry button while the others still go out. Channels already published are never re-posted.
-7. **Archive** hides finished campaigns from the list (the archived view still shows them; unarchive any time).
+6. **Images already published elsewhere:** Files has a second box, next to the upload, for images that exist somewhere already. Paste one of:
+   - a **Galaxy Hub news post** that is merged: its address (`https://galaxyproject.org/news/2026-11-10-ai4social/`) or just its folder (`2026-11-10-ai4social`). It is read from the local Hub checkout (`GALAXY_HUB_PATH`), so `git pull` there first for a post merged today. The alt text the post wrote comes with each image, so the AI doesn't have to guess it.
+   - a **web page**: every image it shows is offered, with the alt text the page gave it.
+   - **one image address**, when you already have the link.
+
+   A PDF or Word document in Files also gets an **Import images** button, which pulls the figures out of it (`pdfimages` for a PDF, `word/media/` for a .docx; anything under 150px is skipped as a logo or a rule).
+
+   Nothing is taken in by the click: the images are listed first, and you tick the ones you want. A Hub post is Galaxy's own, so its images start ticked. Everything else starts unticked and needs a second box — *these images may be republished by the Galaxy Project* — because importing them puts them in a Hub pull request and on the social accounts. Imported images land in Files on no channel, like an upload.
+7. **Approve:** the checklist lists what blocks approval (empty or too-long drafts, missing or unchecked alt text, unplaced Hub images, unknown Hub authors). Approve publishes immediately. A failed channel shows its error and a Retry button while the others still go out. Channels already published are never re-posted.
+8. **Archive** hides finished campaigns from the list (the archived view still shows them; unarchive any time).
 
 Every edit, chat turn, upload and approval is recorded with the user's handle in the campaign's history.
 
