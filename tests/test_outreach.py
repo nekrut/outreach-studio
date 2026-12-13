@@ -325,6 +325,7 @@ def test_gemini_key_stays_out_of_urls_and_errors(monkeypatch) -> None:
     monkeypatch.setattr(httpx, "post", fake_post)
     monkeypatch.setenv("OUTREACH_LLM_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", key)
+    monkeypatch.setenv("OUTREACH_LLM_RETRIES", "1")  # this is about the message, not the retrying
     with pytest.raises(LLMError) as err:
         generator._complete("s", "u")
     assert str(err.value) == "gemini API request failed: HTTP 429"
@@ -2040,3 +2041,115 @@ def test_galaxy_notification_schema_export_auth_and_gated_publish(tmp_path, monk
     assert posted[0][1]["headers"]["x-api-key"] == "gxy-admin-secret"
     assert posted[0][1]["json"]["category"] == "broadcast"
     assert camp.items["galaxy_notification"].published and camp.status == "published"
+
+
+def test_a_busy_provider_is_tried_again_and_then_gives_its_own_reason(monkeypatch) -> None:
+    """Free-tier capacity comes and goes: a 503 should cost a few seconds, not a set of drafts."""
+    slept: list[float] = []
+    monkeypatch.setattr(generator.time, "sleep", slept.append)
+    monkeypatch.setenv("OUTREACH_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTEST")
+    busy = {"error": {"code": 503, "message": "This model is currently experiencing high demand."}}
+    answers = [
+        httpx.Response(503, json=busy),
+        httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": '{"ok": "yes"}'}]}}]}),
+    ]
+
+    def fake_post(url, **kwargs):
+        response = answers.pop(0)
+        response.request = httpx.Request("POST", url)
+        response.raise_for_status()
+        return response
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    assert generator._complete("s", "u") == '{"ok": "yes"}'
+    assert slept == [2.0] and answers == []
+
+
+def test_retries_stop_at_the_limit_and_leave_a_bad_request_alone(monkeypatch) -> None:
+    monkeypatch.setattr(generator.time, "sleep", lambda _: None)
+    monkeypatch.setenv("OUTREACH_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTEST")
+    tries = {"n": 0}
+
+    def answer(status, body):
+        def fake_post(url, **kwargs):
+            tries["n"] += 1
+            response = httpx.Response(status, json=body, request=httpx.Request("POST", url))
+            response.raise_for_status()
+
+        return fake_post
+
+    # A model that is gone is not worth asking again, and the reply says which one and what to use
+    gone = {"error": {"message": "This model models/gemini-2.5-flash is no longer available to new users."}}
+    monkeypatch.setattr(httpx, "post", answer(404, gone))
+    with pytest.raises(LLMError, match="HTTP 404 — This model models/gemini-2.5-flash is no longer available"):
+        generator._complete("s", "u")
+    assert tries["n"] == 1
+
+    # A busy provider is asked again, up to the limit, and then says why it gave up
+    tries["n"] = 0
+    monkeypatch.setenv("OUTREACH_LLM_RETRIES", "3")
+    monkeypatch.setattr(httpx, "post", answer(503, {"error": {"message": "high demand"}}))
+    with pytest.raises(LLMError, match="HTTP 503 — high demand"):
+        generator._complete("s", "u")
+    assert tries["n"] == 3
+
+
+def test_a_dropped_connection_is_tried_again(monkeypatch) -> None:
+    """What a free-tier key sees most: the server hangs up mid-generation."""
+    monkeypatch.setattr(generator.time, "sleep", lambda _: None)
+    monkeypatch.setenv("OUTREACH_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTEST")
+    calls = {"n": 0}
+
+    def fake_post(url, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    assert generator._complete("s", "u") == "{}"
+    assert calls["n"] == 2
+
+
+def test_the_provider_says_how_long_to_wait(monkeypatch) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(generator.time, "sleep", slept.append)
+    monkeypatch.setenv("OUTREACH_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTEST")
+    quota = {"error": {"message": "quota", "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                                        "retryDelay": "17s"}]}}
+    answers = [
+        httpx.Response(429, json=quota),
+        httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}),
+    ]
+
+    def fake_post(url, **kwargs):
+        response = answers.pop(0)
+        response.request = httpx.Request("POST", url)
+        response.raise_for_status()
+        return response
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    assert generator._complete("s", "u") == "{}"
+    assert slept == [17.0]  # the provider's own RetryInfo, not our backoff
+
+
+def test_the_gemini_default_model_is_one_a_new_key_can_use(monkeypatch) -> None:
+    """gemini-2.5-flash was retired for new keys: the default must be a model they can actually call."""
+    seen = {}
+    monkeypatch.setattr(
+        httpx, "post",
+        lambda url, **kw: seen.update(url=url) or httpx.Response(
+            200, json={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}, request=httpx.Request("POST", url)
+        ),
+    )
+    generator._call_gemini("s", "u", "AIzaTEST", None)
+    assert f"models/{generator.DEFAULT_GEMINI_MODEL}:generateContent" in seen["url"]
+    assert generator.DEFAULT_GEMINI_MODEL != "gemini-2.5-flash"
