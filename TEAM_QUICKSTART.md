@@ -4,10 +4,10 @@ Draft Galaxy Hub news articles, social posts (LinkedIn, Bluesky, Mastodon, Matri
 
 ## 1. Access & Sign-In
 
-- **Dashboard URL (Tailscale Funnel):** `https://garage-max.tailf1b947.ts.net/`
+- **Dashboard URL:** `https://<OUTREACH_PUBLIC_URL>/` (configured in `.env`)
 - **Authentication:** Click **Sign in with GitHub**. Only allowlisted GitHub handles in `users.json` can sign in (sessions persist across server restarts for 12 hours).
-  - Add an editor: `TMPDIR=/media/anton/samsung/tmp uv run outreach user-add <github_handle>`
-  - Add an approver: `TMPDIR=/media/anton/samsung/tmp uv run outreach user-add <github_handle> --approver`
+  - Add an editor: `uv run outreach user-add <github_handle>`
+  - Add an approver: `uv run outreach user-add <github_handle> --approver`
 
 ## 2. Editor vs. Approver Workflow
 

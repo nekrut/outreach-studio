@@ -6,7 +6,7 @@ Prompt-driven outreach for the Galaxy Project. One prompt produces a Galaxy Hub 
 - [Team Quickstart](TEAM_QUICKSTART.md)
 - [Channels](#channels)
 - [Requirements](#requirements)
-- [Setup](#setup-garage-max)
+- [Setup](#setup)
 - [Configuration](#configuration)
 - [Users and roles](#users-and-roles)
 - [Using the dashboard](#using-the-dashboard)
@@ -75,23 +75,23 @@ Each entry in `accounts.yaml` has:
 - A checkout of [galaxyproject/galaxy-hub](https://github.com/galaxyproject/galaxy-hub) (`GALAXY_HUB_PATH`) to validate Hub authors and tags
 - Tailscale with MagicDNS and HTTPS certificates, to reach the dashboard from other machines
 
-## Setup (garage-max)
+## Setup
 
 ```bash
 uv sync
 cp .env.example .env            # fill in credentials (see comments in the file); keep it mode 600
 claude                          # log in once
 gh auth login                   # token for Galaxy Hub / galaxy-social PRs
-uv run outreach user-add nekrut --approver
+uv run outreach user-add <github_handle> --approver
 uv run outreach auth-check      # channels, dashboard login, Slack
 ```
 
 **GitHub sign-in.** Create an OAuth app (github.com/settings/developers; later under the Galaxy org, only `.env` changes):
 
-- Homepage URL: `https://garage-max.tailf1b947.ts.net`
-- Callback URL: `https://garage-max.tailf1b947.ts.net/auth/callback`
+- Homepage URL: `https://outreach.example.ts.net`
+- Callback URL: `https://outreach.example.ts.net/auth/callback`
 
-Put its client ID and secret in `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET`, and set `OUTREACH_PUBLIC_URL=https://garage-max.tailf1b947.ts.net`. No scopes are requested; GitHub only tells us the handle.
+Put its client ID and secret in `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET`, and set `OUTREACH_PUBLIC_URL=https://outreach.example.ts.net`. No scopes are requested; GitHub only tells us the handle.
 
 **Tailscale.** The server listens on `127.0.0.1:8787` only. Expose it on the tailnet with HTTPS:
 
@@ -100,7 +100,7 @@ tailscale serve --bg 8787
 uv run outreach serve           # keep running (tmux/systemd)
 ```
 
-Colleagues: share the machine with them (Tailscale admin console → Machines → garage-max → Share), allowlist their GitHub handle, and send them the URL.
+Colleagues: share the machine with them (Tailscale admin console → Machines → your server → Share), allowlist their GitHub handle, and send them the URL.
 
 **Slack.** Create an incoming webhook and set `SLACK_WEBHOOK_URL`. Messages go out when drafts are ready, after publishing (with links), on failures, and ~7 days before the LinkedIn token expires.
 
@@ -165,7 +165,7 @@ Every edit, chat turn, upload and approval is recorded with the user's handle in
 
 ## Who writes the text
 
-`OUTREACH_LLM_PROVIDER` picks the model. The default (`auto`) is the local `claude` CLI on this machine's Claude login; the API providers need their key in `.env`. garage-max runs `agy`.
+`OUTREACH_LLM_PROVIDER` picks the model. The default (`auto`) is the local `claude` CLI on this machine's Claude login; the API providers need their key in `.env`. Set `OUTREACH_LLM_PROVIDER=agy` to run the Gemini multi-agent pipeline.
 
 **Gemini through agy** (`OUTREACH_LLM_PROVIDER=agy`): Gemini 4 Hydrogen at high effort runs the whole job as four agents, defined in `src/outreach_studio/agy_agents/`. An editor agent has
 

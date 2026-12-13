@@ -392,12 +392,12 @@ def test_oauth_not_configured(studio, monkeypatch) -> None:
 
 
 def test_secure_cookies_on_https(studio) -> None:
-    studio.app.public_url = "https://garage-max.tailf1b947.ts.net"
+    studio.app.public_url = "https://outreach.example.ts.net"
     studio.app.secure_cookies = True
     c = studio.client()
     r = c.get("/auth/github")
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(r.headers["location"]).query)
-    assert q["redirect_uri"] == ["https://garage-max.tailf1b947.ts.net/auth/callback"]
+    assert q["redirect_uri"] == ["https://outreach.example.ts.net/auth/callback"]
     assert "Secure" in r.headers["set-cookie"]
     state = q["state"][0]
     r = c.get(
@@ -1376,7 +1376,7 @@ def test_serve_starts_and_clears_stale_jobs(cfg, tmp_path, monkeypatch) -> None:
     auth.add_user("nekrut", "approver")
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", "cid")
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "secret")
-    monkeypatch.setenv("OUTREACH_PUBLIC_URL", "https://garage-max.tailf1b947.ts.net")
+    monkeypatch.setenv("OUTREACH_PUBLIC_URL", "https://outreach.example.ts.net")
     seen = {}
 
     def stop_at_once(self, poll_interval=0.5):
@@ -1386,7 +1386,7 @@ def test_serve_starts_and_clears_stale_jobs(cfg, tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(web.DashboardServer, "serve_forever", stop_at_once)
     assert web.serve(cfg, port=0, campaigns_dir=cdir) == 0
     assert seen["address"][0] == "127.0.0.1"
-    assert seen["app"].public_url == "https://garage-max.tailf1b947.ts.net" and seen["app"].secure_cookies
+    assert seen["app"].public_url == "https://outreach.example.ts.net" and seen["app"].secure_cookies
     saved = Campaign.load_slug(camp.slug, cdir)
     assert saved.busy is None and "server restart" in saved.chat[-1].text
 
@@ -1704,7 +1704,7 @@ def test_dashboard_galaxy_notification_card_and_approver_gated_publish(studio, m
 def test_serve_allow_unconfigured_oauth_starts_cleanly(cfg, tmp_path, monkeypatch) -> None:
     cdir = tmp_path / "campaigns"
     auth.add_user("nekrut", "approver")
-    monkeypatch.setenv("OUTREACH_PUBLIC_URL", "https://garage-max.tailf1b947.ts.net")
+    monkeypatch.setenv("OUTREACH_PUBLIC_URL", "https://outreach.example.ts.net")
     # Default strict mode refuses when GITHUB_OAUTH_CLIENT_ID/SECRET are missing
     assert web.serve(cfg, port=0, campaigns_dir=cdir) == 1
     # --allow-unconfigured-oauth starts cleanly (login page serves 200, /auth/github serves 503 setup banner)

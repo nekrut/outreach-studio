@@ -1785,14 +1785,14 @@ def test_oauth_settings_and_urls(monkeypatch) -> None:
     assert auth.oauth_settings() == ("", "", "")
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_ID", " cid ")
     monkeypatch.setenv("GITHUB_OAUTH_CLIENT_SECRET", "secret")
-    monkeypatch.setenv("OUTREACH_PUBLIC_URL", "https://garage-max.tailf1b947.ts.net/")
+    monkeypatch.setenv("OUTREACH_PUBLIC_URL", "https://outreach.example.ts.net/")
     client_id, secret, public = auth.oauth_settings()
-    assert (client_id, secret, public) == ("cid", "secret", "https://garage-max.tailf1b947.ts.net")
-    assert auth.redirect_uri(public) == "https://garage-max.tailf1b947.ts.net/auth/callback"
+    assert (client_id, secret, public) == ("cid", "secret", "https://outreach.example.ts.net")
+    assert auth.redirect_uri(public) == "https://outreach.example.ts.net/auth/callback"
     url = auth.github_authorize_url("cid", auth.redirect_uri(public), "st8")
     assert url.startswith("https://github.com/login/oauth/authorize?")
     assert "client_id=cid" in url and "state=st8" in url and "allow_signup=false" in url
-    assert "redirect_uri=https%3A%2F%2Fgarage-max.tailf1b947.ts.net%2Fauth%2Fcallback" in url
+    assert "redirect_uri=https%3A%2F%2Foutreach.example.ts.net%2Fauth%2Fcallback" in url
     assert "scope" not in url
 
 
@@ -1863,8 +1863,8 @@ def test_github_id_pinned_at_first_sign_in(tmp_path) -> None:
 
 def test_slack_helpers(monkeypatch) -> None:
     assert notify.public_url("/c/x") == "http://localhost:8787/c/x"
-    monkeypatch.setenv("OUTREACH_PUBLIC_URL", "https://garage-max.tailf1b947.ts.net/")
-    assert notify.public_url("/c/x") == "https://garage-max.tailf1b947.ts.net/c/x"
+    monkeypatch.setenv("OUTREACH_PUBLIC_URL", "https://outreach.example.ts.net/")
+    assert notify.public_url("/c/x") == "https://outreach.example.ts.net/c/x"
     assert notify.slack_escape("a & <b>") == "a &amp; &lt;b&gt;"
     assert (
         notify.slack_link("https://e.org/?a=1&b=2", "R&D <news>") == "<https://e.org/?a=1&amp;b=2|R&amp;D &lt;news&gt;>"

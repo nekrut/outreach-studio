@@ -3183,7 +3183,7 @@ def serve(
         callback = (
             auth.redirect_uri(public)
             if public
-            else "<OUTREACH_PUBLIC_URL>/auth/callback (e.g. https://garage-max.tailf1b947.ts.net/auth/callback)"
+            else "<OUTREACH_PUBLIC_URL>/auth/callback (e.g. https://outreach.example.ts.net/auth/callback)"
         )
         setup_msg = (
             f"Sign in with GitHub is not configured. Missing in .env: {', '.join(missing)}\n"

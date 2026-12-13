@@ -18,7 +18,7 @@ from outreach_studio.config import AccountConfig
 from outreach_studio.publishers import MediaFile, PublishResult
 from outreach_studio.publishers.github import GitHubRepo, get_github_token
 
-DEFAULT_HUB_LOCAL_PATH = Path(os.getenv("GALAXY_HUB_PATH") or "/media/anton/samsung/git/galaxy-hub")
+DEFAULT_HUB_LOCAL_PATH = Path(os.getenv("GALAXY_HUB_PATH") or Path.home() / "git" / "galaxy-hub")
 
 
 def load_valid_hub_tags(hub_path: Path = DEFAULT_HUB_LOCAL_PATH) -> set[str]:

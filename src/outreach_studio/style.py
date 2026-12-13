@@ -19,7 +19,7 @@ from types import ModuleType
 
 import yaml
 
-DEFAULT_STYLE_PATH = "/media/anton/samsung/git/writing"
+DEFAULT_STYLE_PATH = str(Path.home() / "git" / "writing")
 LINTER_PATH = Path("papers") / "scripts" / "lint_manuscript_style.py"
 # SKILL.md sections that apply to outreach. The rest is grant and manuscript production (PDFs, page limits).
 _KEEP_SECTIONS = ("HARD RULES", "VOICE", "WORD AND PHRASE BANS", "CLAIM DISCIPLINE")
