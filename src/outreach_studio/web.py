@@ -49,7 +49,6 @@ from outreach_studio.campaign import (
     hub_authorship,
     image_upload_problems,
     import_hub_images_from_text,
-    import_images,
     images_dir,
     item_length,
     list_campaigns,
@@ -65,6 +64,7 @@ from outreach_studio.campaign import (
     sniff_video_clip_type,
     source_key,
     sources_dir,
+    store_imported_images,
     sync_hub_images,
     sync_hub_video,
     video_asset_problem,
@@ -72,7 +72,7 @@ from outreach_studio.campaign import (
 )
 from outreach_studio.config import AccountConfig, StudioConfig
 from outreach_studio.generator import alt_text_uses_claude_fallback, progress_to, reads_scanned_pdfs, text_model_label
-from outreach_studio.image_import import ImportProblem, Origin
+from outreach_studio.image_import import Found, ImportProblem, Origin, collect
 from outreach_studio.publishers import PublishResult
 from outreach_studio.publishers import linkedin as linkedin_pub
 from outreach_studio.publishers.galaxy_hub import (
@@ -1570,7 +1570,8 @@ def _import_picker(origin: Origin, dis: str) -> str:
         )
         facts = " · ".join(f for f in (c.detail, "too large to post" if over else "") if f)
         cells.append(
-            f'<div class="img"><div class="muted">{html.escape(c.name)}{" · " + facts if facts else ""}</div>'
+            f'<div class="img"><div class="muted">{html.escape(c.name)}'
+            f'{" · " + html.escape(facts) if facts else ""}</div>'
             f"<div>{shot}</div>"
             + (f'<div class="muted">Alt text: {html.escape(c.alt)}</div>' if c.alt else "")
             + f'<label><input type="checkbox" name="pick" value="{key}"'
@@ -2849,6 +2850,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         Returns (origin, why not)."""
         try:
             campaign = Campaign.load_slug(slug, self.app.campaigns_dir)
+            if campaign.busy:  # refused below; don't fetch pages or extract documents for a busy campaign
+                return None, None
             return find_campaign_images(campaign, ref, self.app.campaigns_dir), None
         except FileNotFoundError:
             return None, "Campaign not found."
@@ -2892,6 +2895,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             form.get("import_ref") if action == "import-images" else form.get("import_find")
         )
         origin, origin_error = self._find_images(slug, import_ref) if want_images else (None, None)
+        picked = form.getlist("pick") if action == "import-images" else []
+        collected: list[Found] = []
+        collect_error: str | None = None
+        # Fetch picked images or extract document figures before taking the lock
+        if action == "import-images" and origin is not None and picked and (not origin.external or form.get("import_ok")):
+            try:
+                collected = collect(origin, picked)
+            except (ImportProblem, OSError) as exc:
+                collect_error = str(exc)
         show_picker: Origin | None = None
 
         with app.lock:
@@ -2995,7 +3007,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     show_picker = origin
                 location += "#files"
             elif action == "import-images":
-                picked = form.getlist("pick")
                 if origin_error:
                     notes.append(("error", origin_error))
                 elif not picked:
@@ -3008,10 +3019,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     ))
                     show_picker = origin
                 elif origin is not None:
-                    try:
-                        names, refused = import_images(campaign, origin, picked, user, app.campaigns_dir)
-                    except ImportProblem as exc:
-                        names, refused = [], [str(exc)]
+                    if collect_error:
+                        names, refused = [], [collect_error]
+                    else:
+                        names, refused = store_imported_images(campaign, origin, collected, user, app.campaigns_dir)
                     notes += [("error", r) for r in refused]
                     if names:
                         dirty = True

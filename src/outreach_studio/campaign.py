@@ -23,6 +23,7 @@ from outreach_studio.generator import (
     generate_posts,
 )
 from outreach_studio.image_import import (
+    Found,
     ImportProblem,
     Origin,
     collect,
@@ -869,7 +870,7 @@ def find_campaign_images(
         src = next((s for s in campaign.sources if source_key(s) == key), None)
         if src is None or not src.file:
             raise ImportProblem("That document is no longer attached to this campaign.")
-        return document_images(sources_dir(campaign.slug, campaigns_dir) / src.file, src.label)
+        return document_images(sources_dir(campaign.slug, campaigns_dir) / src.file, src.label, ref=f"source:{key}")
     if _HUB_REF.search(ref):
         return hub_post_images(ref, hub_path or _galaxy_hub.DEFAULT_HUB_LOCAL_PATH)
     if re.match(r"^https?://", ref):
@@ -887,13 +888,22 @@ _HUB_NEWS_IN_TEXT = re.compile(
 MAX_HUB_IMPORT_POSTS = 3
 
 
+def _hub_ref_key(ref: str) -> str:
+    """Normalize a Hub news URL or folder name to its folder slug so duplicates are not imported twice."""
+    cleaned = ref.rstrip("/").removesuffix("/index.md").rstrip("/")
+    return cleaned.rsplit("/", 1)[-1].lower()
+
+
 def hub_news_refs(texts: list[str]) -> list[str]:
     """The Galaxy Hub news posts named anywhere in some free text, in the order they appear."""
     found: list[str] = []
+    seen: set[str] = set()
     for text in texts:
         for match in _HUB_NEWS_IN_TEXT.findall(text or ""):
             ref = match.rstrip(".,;:!?)")
-            if ref and ref not in found:
+            key = _hub_ref_key(ref)
+            if ref and key not in seen:
+                seen.add(key)
                 found.append(ref)
     return found[:MAX_HUB_IMPORT_POSTS]
 
@@ -913,15 +923,45 @@ def import_hub_images_from_text(
         return [], ["No Galaxy Hub news post named in the prompt or the link, so no images were imported."]
     added: list[str] = []
     problems: list[str] = []
+    seen_folders: set[Path] = set()
     for ref in refs:
         try:
             origin = hub_post_images(ref, hub_path or _galaxy_hub.DEFAULT_HUB_LOCAL_PATH)
         except ImportProblem as exc:
             problems.append(str(exc))
             continue
+        if origin.base is not None:
+            if origin.base in seen_folders:
+                continue
+            seen_folders.add(origin.base)
         names, refused = import_images(campaign, origin, [c.key for c in origin.candidates], user, campaigns_dir)
         added += names
         problems += refused
+    return added, problems
+
+
+def store_imported_images(
+    campaign: Campaign,
+    origin: Origin,
+    found: list[Found],
+    user: str | None,
+    campaigns_dir: Path = CAMPAIGNS_DIR,
+) -> tuple[list[str], list[str]]:
+    """Store already-collected images into the campaign's Files, on no channel yet, keeping any alt text their
+    origin wrote. Returns (names added, what was refused)."""
+    added: list[str] = []
+    problems: list[str] = []
+    for item in found:
+        try:
+            media = add_image(campaign, item.name, item.data, user, campaigns_dir)
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        if item.alt:
+            media.alt_text = item.alt  # written by a person at the origin, still to be confirmed here
+        added.append(media.name)
+    if added:
+        campaign.log(user, "imported", f"{', '.join(added)} from {origin.label}")
     return added, problems
 
 
@@ -935,20 +975,8 @@ def import_images(
 ) -> tuple[list[str], list[str]]:
     """Put the picked images into the campaign's Files, on no channel yet, keeping any alt text their origin
     wrote. Returns (names added, what was refused)."""
-    added: list[str] = []
-    problems: list[str] = []
-    for found in collect(origin, keys, transport):  # type: ignore[arg-type]
-        try:
-            media = add_image(campaign, found.name, found.data, user, campaigns_dir)
-        except ValueError as exc:
-            problems.append(str(exc))
-            continue
-        if found.alt:
-            media.alt_text = found.alt  # written by a person at the origin, still to be confirmed here
-        added.append(media.name)
-    if added:
-        campaign.log(user, "imported", f"{', '.join(added)} from {origin.label}")
-    return added, problems
+    found = collect(origin, keys, transport)  # type: ignore[arg-type]
+    return store_imported_images(campaign, origin, found, user, campaigns_dir)
 
 
 def _adopt_channel_media(campaign: Campaign, campaigns_dir: Path) -> None:

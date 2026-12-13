@@ -258,8 +258,8 @@ def page_image_candidates(page: str, base_url: str) -> list[Candidate]:
             )
 
     for tag in _IMG_TAG.findall(page):
-        width, height = _attr(tag, "width"), _attr(tag, "height")
-        size = f"{width}×{height} in the page" if width and height else ""
+        width, height = _attr(tag, "width").strip(), _attr(tag, "height").strip()
+        size = f"{width}×{height} in the page" if width.isdigit() and height.isdigit() else ""
         offer(_attr(tag, "src") or _attr(tag, "data-src"), _attr(tag, "alt"), size)
     for meta in re.findall(r"<meta\b[^>]*>", page, re.IGNORECASE | re.DOTALL):
         prop = (_attr(meta, "property") or _attr(meta, "name")).lower()
@@ -273,7 +273,7 @@ def page_image_candidates(page: str, base_url: str) -> list[Candidate]:
 # ---------------------------------------------------------------------------
 
 
-def document_images(path: Path, label: str) -> Origin:
+def document_images(path: Path, label: str, ref: str | None = None) -> Origin:
     """The images embedded in a PDF or Word document the team attached as a source. Small ones (rules, bullets,
     logos) are left out."""
     if not path.is_file():
@@ -304,7 +304,7 @@ def document_images(path: Path, label: str) -> Origin:
         raise ImportProblem(f"{label}: no images in it big enough to post (anything under {MIN_EMBEDDED_PIXELS}px is skipped).")
     return Origin(
         kind="document",
-        ref=f"source:{label}",
+        ref=ref or f"source:{path.name}",
         label=f"document {label}",
         external=True,
         candidates=candidates[:MAX_CANDIDATES],
@@ -349,12 +349,15 @@ def collect(origin: Origin, keys: list[str], transport: httpx.BaseTransport | No
     """The bytes of the candidates whose keys were picked, in the origin's order. A key the origin does not offer
     is ignored, so a stale or edited form can never make the server fetch something else."""
     wanted = [c for c in origin.candidates if c.key in set(keys)]
+    if not wanted:
+        return []
+    doc_blobs = _document_blobs(origin) if origin.kind == "document" else {}
     found: list[Found] = []
     for candidate in wanted:
         if origin.kind == "hub":
             data = (origin.base / candidate.key).read_bytes() if origin.base else b""
         elif origin.kind == "document":
-            data = _document_bytes(origin, candidate.key)
+            data = doc_blobs.get(candidate.key, b"")
         else:
             try:
                 data = fetch(candidate.key, transport, max_bytes=MAX_IMPORT_BYTES).data
@@ -365,12 +368,12 @@ def collect(origin: Origin, keys: list[str], transport: httpx.BaseTransport | No
     return found
 
 
-def _document_bytes(origin: Origin, key: str) -> bytes:
+def _document_blobs(origin: Origin) -> dict[str, bytes]:
     if origin.base is None or not origin.base.is_file():
-        return b""
+        return {}
     data = origin.base.read_bytes()
     pairs = _pdf_images(origin.base, origin.base.name) if data[:5] == b"%PDF-" else _docx_images(data, origin.base.name)
-    return next((blob for name, blob in pairs if name == key), b"")
+    return dict(pairs)
 
 
 # ---------------------------------------------------------------------------

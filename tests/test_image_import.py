@@ -356,3 +356,47 @@ def test_an_image_too_big_for_a_campaign_is_refused_with_its_name(tmp_path, cfg,
     origin = hub_post_images("2026-11-05-big", hub)
     added, refused = import_images(camp, origin, ["big.png"], "nekrut", cdir)
     assert added == [] and "big.png: larger than" in refused[0]
+
+
+def test_non_numeric_img_dimensions_are_ignored() -> None:
+    malicious = '<img src="/a.png" width=\'100<script>alert(1)</script>\' height="200">'
+    candidates = image_import.page_image_candidates(malicious, "https://news.example.org/post")
+    assert len(candidates) == 1
+    assert candidates[0].detail == ""
+
+
+def test_collect_reads_document_once_for_multiple_picked_images(tmp_path, monkeypatch) -> None:
+    doc = tmp_path / "Program 2026.docx"
+    doc.write_bytes(docx_with({"image1.png": png_bytes(900, 600), "image2.png": png_bytes(800, 500)}))
+    origin = document_images(doc, "Program 2026.docx")
+    calls = {"n": 0}
+    real = image_import._docx_images
+
+    def spy(data: bytes, label: str):
+        calls["n"] += 1
+        return real(data, label)
+
+    monkeypatch.setattr(image_import, "_docx_images", spy)
+    found = collect(origin, [c.key for c in origin.candidates])
+    assert len(found) == 2 and calls["n"] == 1
+
+
+def test_hub_news_refs_deduplicates_url_and_folder_name(tmp_path, cfg) -> None:
+    from outreach_studio.campaign import hub_news_refs, import_hub_images_from_text
+
+    refs = hub_news_refs([
+        "Check out 2026-10-21-ibsb2026 and https://galaxyproject.org/news/2026-10-21-ibsb2026/",
+        "https://galaxyproject.org/news/2026/2026-10-21-ibsb2026/",
+    ])
+    assert len(refs) == 1
+    hub = make_hub(tmp_path, "2026-10-21-ibsb2026", INDEX, {"jena.jpg": JPEG})
+    cdir = tmp_path / "campaigns"
+    camp = new_campaign("IBSB", [cfg.accounts["linkedin_1"]], created_by="nekrut", campaigns_dir=cdir)
+    added, problems = import_hub_images_from_text(
+        camp,
+        ["See 2026-10-21-ibsb2026", "https://galaxyproject.org/news/2026-10-21-ibsb2026/"],
+        "nekrut",
+        cdir,
+        hub_path=hub,
+    )
+    assert added == ["jena.jpg"] and problems == []

@@ -1873,3 +1873,84 @@ def test_unticked_the_hub_import_box_leaves_the_prompt_alone(studio, tmp_path, m
     slug = r.headers["location"].rsplit("/", 1)[1]
     saved = studio.wait_idle(slug)
     assert saved.images == [] and not any("Imported" in m.text for m in saved.chat)
+
+
+def test_import_picker_escapes_detail_html() -> None:
+    origin = image_import_mod.Origin(
+        kind="page",
+        ref="https://news.example.org/post",
+        label="web page news.example.org",
+        external=True,
+        candidates=[
+            image_import_mod.Candidate(
+                key="https://news.example.org/a.png",
+                name="a.png",
+                detail='<script>alert("xss")</script>',
+                preview="https://news.example.org/a.png",
+            )
+        ],
+    )
+    rendered = web._import_picker(origin, "")
+    assert "<script>" not in rendered and "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in rendered
+
+
+def test_importing_images_from_attached_document_with_spaced_name_and_outside_lock(studio, monkeypatch) -> None:
+    import io
+    import zipfile
+
+    from outreach_studio import sources as sources_mod
+    from outreach_studio.campaign import add_source, source_key
+    from outreach_studio.sources import Extracted
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("word/document.xml", "<xml/>")
+        z.writestr("word/media/image1.png", png_bytes(900, 600))
+
+    c = studio.login()
+    camp = studio.make("linkedin_1")
+    src = add_source(
+        camp,
+        Extracted("file", "Program 2026.docx", "docx", sources_mod.DOCX_TYPE, "Talks", buf.getvalue()),
+        "nekrut",
+        studio.cdir,
+    )
+    camp.save(studio.cdir)
+    key = source_key(src)
+    assert key != src.label  # sanitized file name differs from display label
+
+    # Clicking Import images on the attached document renders the picker with source:<key>
+    r = studio.submit(c, camp.slug, f"find-images:source:{key}")
+    assert r.status_code == 200 and f'name="import_ref" value="source:{key}"' in r.text
+
+    # Collecting the picked image must happen outside app.lock (another thread can acquire it)
+    can_acquire: list[bool] = []
+    real_collect = web.collect
+
+    def spy_collect(*args, **kwargs):
+        import threading
+
+        def probe() -> None:
+            got = studio.app.lock.acquire(blocking=False)
+            can_acquire.append(got)
+            if got:
+                studio.app.lock.release()
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join()
+        return real_collect(*args, **kwargs)
+
+    monkeypatch.setattr(web, "collect", spy_collect)
+
+    r = studio.submit(
+        c,
+        camp.slug,
+        "import-images",
+        page=r.text,
+        add=[("pick", "word/media/image1.png"), ("import_ok", "1")],
+    )
+    assert r.status_code == 303 and r.headers["location"].endswith("#files")
+    assert can_acquire == [True]
+    saved = studio.wait_idle(camp.slug)
+    assert [m.name for m in saved.images] == ["program-2026-1.png"]
