@@ -21,6 +21,7 @@ class AccountConfig(BaseModel):
     repo: str = "usegalaxy-eu/galaxy-social"
     media: list[str] = Field(default_factory=lambda: ["linkedin-galaxyproject"])
     auto_merge: bool = True
+    combine_prs: bool = True  # galaxy_social: share one PR with the campaign's other galaxy-social channels
     group: str = ""  # who posts (organization or person): a row of the dashboard's channel grid
 
     @property

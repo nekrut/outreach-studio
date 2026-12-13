@@ -46,7 +46,11 @@ from outreach_studio.publishers.galaxy_notification import (
     parse_or_format_galaxy_notification,
     publish_to_galaxy_notification,
 )
-from outreach_studio.publishers.galaxy_social import publish_to_galaxy_social
+from outreach_studio.publishers.galaxy_social import (
+    SocialPost,
+    publish_galaxy_social_batch,
+    publish_to_galaxy_social,
+)
 from outreach_studio.publishers.linkedin import publish_to_linkedin
 from outreach_studio.publishers.twitter import publish_to_twitter, x_weighted_length
 from outreach_studio.sources import Extracted
@@ -1194,6 +1198,29 @@ def _publish_item(
     )
 
 
+Pending = tuple[str, "CampaignItem", AccountConfig]
+
+
+def _galaxy_social_batches(pending: list[Pending]) -> tuple[list[list[Pending]], list[Pending]]:
+    """Split the channels into galaxy-social groups that share one pull request, and the rest.
+
+    Channels group by repo and `auto_merge` (a merging PR and a reviewed one cannot be the same PR).
+    `combine_prs: false` in accounts.yaml keeps a channel on its own. A group of one is not a batch:
+    it takes the ordinary single-channel path.
+    """
+    groups: dict[tuple[str, bool], list[Pending]] = {}
+    singles: list[Pending] = []
+    for entry in pending:
+        acc = entry[2]
+        if acc.platform == "galaxy_social" and acc.combine_prs:
+            groups.setdefault((acc.repo, acc.auto_merge), []).append(entry)
+        else:
+            singles.append(entry)
+    batches = [g for g in groups.values() if len(g) > 1]
+    singles.extend(entry for g in groups.values() if len(g) == 1 for entry in g)
+    return batches, singles
+
+
 def publish_campaign(
     campaign: Campaign,
     cfg: StudioConfig,
@@ -1203,7 +1230,20 @@ def publish_campaign(
     only: list[str] | None = None,
     include_broadcast: bool = False,
 ) -> list[PublishResult]:
-    results: list[PublishResult] = []
+    results: dict[str, PublishResult] = {}
+    pending: list[Pending] = []
+
+    def record(item_id: str, item: CampaignItem, res: PublishResult) -> None:
+        if res.success and not dry_run:
+            item.published = True
+            item.publish_url = res.url
+            item.publish_error = None
+            if res.error:  # went out with a caveat, e.g. galaxy-social PR opened but not merged
+                campaign.log(approved_by or "cli", "warning", f"{item_id}: {res.error}"[:300])
+        elif not res.success:
+            item.publish_error = res.error
+        results[item_id] = res
+
     for item_id, item in campaign.items.items():
         # Never re-post a channel that already went out (retry after a partial failure)
         if not item.enabled or item.published or (only is not None and item_id not in only):
@@ -1214,31 +1254,29 @@ def publish_campaign(
             continue
         acc = cfg.accounts.get(item_id)
         if not acc:
-            res = PublishResult(
+            record(item_id, item, PublishResult(
                 account_id=item_id,
                 account_name=item.account_name,
                 platform=item.platform,
                 success=False,
                 error="Channel is not configured in accounts.yaml",
                 content=item.content,
-            )
-        else:
-            try:
-                extra = (
-                    _hub_extra_files(campaign, item.content, campaigns_dir)
-                    if acc.platform == "galaxy_hub"
-                    else None
-                )
-                res = _publish_item(
-                    acc,
-                    item.content,
-                    dry_run=dry_run,
-                    media=media_files(campaign, item_id, campaigns_dir) or None,
-                    authors=campaign.authors or None,
-                    extra_files=extra or None,
-                )
-            except Exception as exc:  # one broken channel must not stop the others
-                res = PublishResult(
+            ))
+            continue
+        pending.append((item_id, item, acc))
+
+    batches, singles = _galaxy_social_batches(pending)
+
+    for group in batches:
+        posts = [
+            SocialPost(account=acc, content=item.content, media=media_files(campaign, item_id, campaigns_dir))
+            for item_id, item, acc in group
+        ]
+        try:
+            batch_results = publish_galaxy_social_batch(posts, label=campaign.slug, dry_run=dry_run)
+        except Exception as exc:  # one broken group must not stop the other channels
+            batch_results = [
+                PublishResult(
                     account_id=acc.id,
                     account_name=acc.name,
                     platform=acc.platform,
@@ -1246,26 +1284,54 @@ def publish_campaign(
                     error=f"{type(exc).__name__}: {exc}",
                     content=item.content,
                 )
+                for _item_id, item, acc in group
+            ]
+        for (item_id, item, _acc), res in zip(group, batch_results):
+            record(item_id, item, res)
+        # Once for the whole batch: the PR is open, so if the process dies now a retry must not open a second
+        if not dry_run:
+            campaign.save(campaigns_dir)
+
+    for item_id, item, acc in singles:
+        try:
+            extra = (
+                _hub_extra_files(campaign, item.content, campaigns_dir)
+                if acc.platform == "galaxy_hub"
+                else None
+            )
+            res = _publish_item(
+                acc,
+                item.content,
+                dry_run=dry_run,
+                media=media_files(campaign, item_id, campaigns_dir) or None,
+                authors=campaign.authors or None,
+                extra_files=extra or None,
+            )
+        except Exception as exc:  # one broken channel must not stop the others
+            res = PublishResult(
+                account_id=acc.id,
+                account_name=acc.name,
+                platform=acc.platform,
+                success=False,
+                error=f"{type(exc).__name__}: {exc}",
+                content=item.content,
+            )
+        record(item_id, item, res)
         if res.success and not dry_run:
-            item.published = True
-            item.publish_url = res.url
-            item.publish_error = None
-            if res.error:  # went out with a caveat, e.g. galaxy-social PR opened but not merged
-                campaign.log(approved_by or "cli", "warning", f"{item_id}: {res.error}"[:300])
             campaign.save(campaigns_dir)  # at once: if the process dies now, a retry must not post this again
-        elif not res.success:
-            item.publish_error = res.error
-        results.append(res)
+
+    # Back into the campaign's own channel order: the dashboard and the report read one line per channel
+    results_list = [results[item_id] for item_id in campaign.items if item_id in results]
 
     if not dry_run:
         campaign.approved_by = approved_by
         campaign.approved_at = _now_iso()
-        summary = ", ".join(f"{r.account_id}={'ok' if r.success else 'failed'}" for r in results)
+        summary = ", ".join(f"{r.account_id}={'ok' if r.success else 'failed'}" for r in results_list)
         campaign.log(approved_by or "cli", "retried" if only is not None else "approved", summary)
         if all(i.published for i in campaign.items.values() if i.enabled):
             campaign.status = "published"
     campaign.save(campaigns_dir)
-    return results
+    return results_list
 
 
 def clear_stale_busy(campaigns_dir: Path = CAMPAIGNS_DIR) -> int:

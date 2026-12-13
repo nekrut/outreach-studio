@@ -781,6 +781,177 @@ def test_galaxy_social_merge_failure_after_pr_is_success(fake_repo, cfg, monkeyp
     assert res.success and "405" in res.error and "awaiting merge" in res.post_id
 
 
+def _social(cfg, **changes):
+    """A galaxy-social account built from the fixture's one, with the changes applied."""
+    return cfg.accounts["linkedin_2"].model_copy(update=changes)
+
+
+def test_galaxy_social_batch_shares_one_pr(fake_repo, cfg, tmp_path) -> None:
+    linkedin = cfg.accounts["linkedin_2"]
+    bluesky = _social(cfg, id="gs_bluesky", name="Bluesky", media=["bluesky-galaxyproject"])
+    mastodon = _social(cfg, id="gs_mastodon", name="Mastodon", media=["mastodon-galaxyproject"])
+    shared = _media(tmp_path, 1)  # the same picture on two channels
+    results = social_pub.publish_galaxy_social_batch(
+        [
+            social_pub.SocialPost(account=linkedin, content="LinkedIn draft", media=shared),
+            social_pub.SocialPost(account=bluesky, content="Bluesky draft", media=shared),
+            social_pub.SocialPost(account=mastodon, content="Mastodon draft"),
+        ],
+        label="tabicl-release",
+    )
+    assert [r.account_id for r in results] == ["linkedin_2", "gs_bluesky", "gs_mastodon"]
+    assert all(r.success for r in results)
+    assert len({r.url for r in results}) == 1  # one PR, one link on every card
+
+    assert len(fake_repo.instances) == 1
+    repo = fake_repo.instances[0]
+    assert len(repo.branches) == 1 and len(repo.prs) == 1 and repo.merged == []
+    assert "tabicl-release" in repo.branches[0]
+
+    md = {path: data.decode() for path, data in repo.files.items() if path.endswith(".md")}
+    assert len(md) == 3
+    by_account = {path.rsplit("-", 1)[1][:-3]: text for path, text in md.items()}
+    assert set(by_account) == {"linkedin_2", "gs_bluesky", "gs_mastodon"}
+    assert by_account["gs_bluesky"].startswith("---\nmedia:\n- bluesky-galaxyproject\n---\n\nBluesky draft\n")
+
+    # one upload for the picture both channels attach, linked from both posts
+    images = [path for path in repo.files if path.startswith("posts/images/")]
+    assert len(images) == 1
+    url = f"https://raw.githubusercontent.com/{linkedin.repo}/sha1/{images[0]}"
+    assert f"![alt 1]({url})" in by_account["linkedin_2"]
+    assert f"![alt 1]({url})" in by_account["gs_bluesky"]
+    assert "![" not in by_account["gs_mastodon"]
+
+    pr = repo.prs[0]
+    assert "3 channels" in pr["title"]
+    assert "`bluesky-galaxyproject`" in pr["body"] and "Mastodon" in pr["body"] and "1 image" in pr["body"]
+
+
+def test_galaxy_social_branch_does_not_repeat_the_campaign_date(fake_repo, cfg) -> None:
+    posts = [
+        social_pub.SocialPost(account=cfg.accounts["linkedin_2"], content="A"),
+        social_pub.SocialPost(account=_social(cfg, id="gs_bluesky", name="Bluesky"), content="B"),
+    ]
+    social_pub.publish_galaxy_social_batch(posts, label="2026-12-10-tabicl-on-galaxy-europe-193445")
+    repo = fake_repo.instances[0]
+    branch = repo.branches[0]
+    # the stem already opens with the publish date: the campaign slug must not bring a second one
+    assert branch.startswith("outreach/") and "2026-12-10" not in branch
+    assert "tabicl" in branch
+    for path in repo.files:
+        assert "2026-12-10" not in path
+    assert all("tabicl" in path for path in repo.files if path.endswith(".md"))
+
+
+def test_galaxy_social_batch_dry_run_touches_nothing(fake_repo, cfg) -> None:
+    posts = [
+        social_pub.SocialPost(account=cfg.accounts["linkedin_2"], content="A"),
+        social_pub.SocialPost(account=_social(cfg, id="gs_bluesky", name="Bluesky"), content="B"),
+    ]
+    results = social_pub.publish_galaxy_social_batch(posts, label="x", dry_run=True)
+    assert [r.success and r.dry_run for r in results] == [True, True]
+    assert all(r.url.endswith("/usegalaxy-eu/galaxy-social/pulls") for r in results)
+    assert fake_repo.instances == []
+    assert social_pub.publish_galaxy_social_batch([], label="x") == []
+
+
+def test_galaxy_social_batch_failure_is_all_or_nothing(fake_repo, cfg, monkeypatch) -> None:
+    def refuse(self, title, head, body):
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(fake_repo, "open_pr", refuse)
+    posts = [
+        social_pub.SocialPost(account=cfg.accounts["linkedin_2"], content="A"),
+        social_pub.SocialPost(account=_social(cfg, id="gs_bluesky", name="Bluesky"), content="B"),
+    ]
+    results = social_pub.publish_galaxy_social_batch(posts, label="x")
+    # no PR means no channel went out: a retry is clean
+    assert [r.success for r in results] == [False, False]
+    assert all("timed out" in (r.error or "") for r in results)
+
+
+def test_galaxy_social_batch_merges_when_every_account_agrees(fake_repo, cfg) -> None:
+    merging = _social(cfg, auto_merge=True)
+    posts = [
+        social_pub.SocialPost(account=merging, content="A"),
+        social_pub.SocialPost(account=merging.model_copy(update={"id": "gs_bluesky"}), content="B"),
+    ]
+    assert all(r.success for r in social_pub.publish_galaxy_social_batch(posts, label="x"))
+    assert fake_repo.instances[-1].merged == [42]
+
+
+def _social_cfg(cfg) -> StudioConfig:
+    """The fixture's channels plus three more galaxy-social ones, one of them opted out of sharing."""
+    extra = [
+        _social(cfg, id="gs_bluesky", name="Bluesky", media=["bluesky-galaxyproject"], max_length=300),
+        _social(cfg, id="gs_mastodon", name="Mastodon", media=["mastodon-galaxyproject"], max_length=500),
+        _social(cfg, id="gs_alone", name="Own PR please", media=["matrix-eu-announce"], combine_prs=False),
+    ]
+    return StudioConfig(accounts={**cfg.accounts, **{a.id: a for a in extra}})
+
+
+def test_publish_campaign_shares_one_galaxy_social_pr(fake_repo, cfg, cdir, monkeypatch) -> None:
+    full = _social_cfg(cfg)
+    ids = ["linkedin_1", "linkedin_2", "gs_bluesky", "gs_mastodon", "gs_alone"]
+    c = create_campaign_draft(
+        "Release", [full.accounts[i] for i in ids], mock_llm=True, campaigns_dir=cdir
+    )
+    monkeypatch.setattr(
+        campaign_mod,
+        "publish_to_linkedin",
+        lambda acc, content, dry_run=False, media=None: PublishResult(
+            account_id=acc.id, account_name=acc.name, platform=acc.platform, success=True,
+            url="https://linkedin.example/1", content=content,
+        ),
+    )
+    results = publish_campaign(c, full, approved_by="nekrut", campaigns_dir=cdir)
+
+    # results stay in the campaign's own channel order, one line per channel
+    assert [r.account_id for r in results] == ids
+    assert all(r.success for r in results)
+
+    # the three sharing channels opened one PR; the opted-out one opened its own
+    assert len(fake_repo.instances) == 2
+    batched, alone = fake_repo.instances
+    assert len([p for p in batched.files if p.endswith(".md")]) == 3
+    # the campaign names the branch, without repeating the date its slug opens with
+    assert len(batched.prs) == 1
+    assert c.slug.split("-", 3)[3][:20] in batched.branches[0] and batched.branches[0].count(c.slug[:10]) == 1
+    assert len([p for p in alone.files if p.endswith(".md")]) == 1
+    assert len(alone.prs) == 1
+
+    saved = Campaign.load_slug(c.slug, cdir)
+    assert all(saved.items[i].published for i in ids)
+    assert saved.status == "published"
+
+
+def test_publish_campaign_batch_failure_leaves_nothing_published(fake_repo, cfg, cdir, monkeypatch) -> None:
+    full = _social_cfg(cfg)
+    ids = ["linkedin_2", "gs_bluesky", "gs_mastodon"]
+    c = create_campaign_draft("Release", [full.accounts[i] for i in ids], mock_llm=True, campaigns_dir=cdir)
+
+    def refuse(self, title, head, body):
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(fake_repo, "open_pr", refuse)
+    results = publish_campaign(c, full, approved_by="nekrut", campaigns_dir=cdir)
+    assert [r.success for r in results] == [False, False, False]
+    saved = Campaign.load_slug(c.slug, cdir)
+    assert not any(saved.items[i].published for i in ids)
+    assert all("timed out" in (saved.items[i].publish_error or "") for i in ids)
+
+
+def test_publish_campaign_retry_of_one_channel_opens_its_own_pr(fake_repo, cfg, cdir) -> None:
+    full = _social_cfg(cfg)
+    ids = ["linkedin_2", "gs_bluesky"]
+    c = create_campaign_draft("Release", [full.accounts[i] for i in ids], mock_llm=True, campaigns_dir=cdir)
+    results = publish_campaign(c, full, approved_by="nekrut", campaigns_dir=cdir, only=["gs_bluesky"])
+    assert [r.account_id for r in results] == ["gs_bluesky"]
+    repo = fake_repo.instances[0]
+    assert len([p for p in repo.files if p.endswith(".md")]) == 1
+    assert len(repo.prs) == 1
+
+
 def test_hub_authors_enforced() -> None:
     md = "---\ntitle: T\ncontributions:\n  authorship: [someone]\n  funding: [nsf]\n---\n\nBody text."
     out, meta = hub_pub.parse_or_format_hub_markdown(md, authors=["alice", "bob"])

@@ -47,7 +47,7 @@ Channels are defined in `accounts.yaml`:
 | `gs_bluesky_vgp`, `gs_mastodon_vgp` | Vertebrate Genomes Project Bluesky, Mastodon | galaxy-social PR |
 | `galaxy_notification` | Galaxy in-app broadcast (`/api/notifications/broadcast`) | JSON/curl export + approver-gated API POST (never auto-published) |
 
-Every galaxy-social channel is one plugin from that repo's `plugins.yml` (`media` in `accounts.yaml`), gets its own draft and opens its own PR. The new-campaign form shows the channels as a grid, who posts (`group`) by where; only the Hub, personal LinkedIn and Galaxy Project LinkedIn are ticked by default (`preselect`).
+Every galaxy-social channel is one plugin from that repo's `plugins.yml` (`media` in `accounts.yaml`) and gets its own draft; a campaign's galaxy-social channels then share ONE pull request, one post file each (`combine_prs: false` keeps a channel on its own). The new-campaign form shows the channels as a grid, who posts (`group`) by where; only the Hub, personal LinkedIn and Galaxy Project LinkedIn are ticked by default (`preselect`).
 
 X (`twitter_1`, `twitter_2`) is disabled: its API credits ran out on 2026-10-30. Its publisher still uses OAuth 1.0a, which X drops on 2027-01-01, so it needs an OAuth 2.0 migration before it is turned back on.
 
@@ -62,6 +62,7 @@ Each entry in `accounts.yaml` has:
 | `max_length` | character limit the drafts must respect (X counts URLs as 23) |
 | `persona` | instructions to the AI for this channel's voice, length and structure |
 | `repo`, `media`, `auto_merge` | galaxy-social / Hub only: target repo, galaxy-social plugin names, merge the PR automatically |
+| `combine_prs` | galaxy-social only: share one PR with the campaign's other galaxy-social channels (default `true`) |
 
 ## Requirements
 
@@ -189,7 +190,7 @@ agy uses its own settings and sign-in in `~/.cache/outreach-studio/agy-home`, so
 Approval publishes every pending, enabled channel. Each result is saved as soon as it arrives, so a crash mid-way never re-posts a channel on retry.
 
 - **Galaxy Hub:** a branch `news/<date>-<slug>-<time>` on `galaxyproject/galaxy-hub` with `content/news/<year>/<date>-<slug>/index.md` and its images, and a PR titled `News: <title>`. The listing date is the publish date. Someone merges the PR after the Hub's CI passes.
-- **galaxy-social:** one PR per channel on `usegalaxy-eu/galaxy-social`: `posts/<year>/<stem>.md` with the plugin list as frontmatter, images under `posts/images/`, linked by commit so they keep working after the branch is deleted. With `auto_merge: true` the PR is merged at once; otherwise a maintainer merges it, and galaxy-social posts it.
+- **galaxy-social:** one PR per campaign on `usegalaxy-eu/galaxy-social`, holding every galaxy-social channel of that campaign: `posts/<year>/<stem>-<channel>.md` each with its own plugin list as frontmatter, images once under `posts/images/<stem>/`, linked by commit so they keep working after the branch is deleted. A channel with `combine_prs: false`, or one retried on its own from its card, gets a PR to itself. The PR is all-or-nothing: if it cannot be opened, no channel is marked published and a retry is clean. With `auto_merge: true` the PR is merged at once; otherwise a maintainer merges it, and galaxy-social posts it.
 - **Personal LinkedIn:** posted directly through the LinkedIn Posts API (up to 20 images, with alt text). Live immediately. Personal tokens last ~60 days: with `LINKEDIN_CLIENT_ID`/`SECRET` set, the dashboard shows a banner and Slack is notified 7 days before expiry. Renew with `uv run outreach linkedin-oauth` and update `.env`.
 - **X:** disabled (see [Channels](#channels)).
 
