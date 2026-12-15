@@ -35,6 +35,8 @@ IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif"}
 MIN_EMBEDDED_PIXELS = 150
 MIN_EMBEDDED_BYTES = 4 * 1024  # only for an image whose header does not give its size
 HUB_IMAGE_BASE = "https://galaxyproject.org/images/news"
+HUB_NEWS_BASE = "https://galaxyproject.org/news"
+_HUB_POST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _HUB_NEWS_PATH = re.compile(r"/news/(?:\d{4}/)?([^/?#]+)")
 _MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(\s*(?:\./)?([^)\s]+)")
 _IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
@@ -83,17 +85,12 @@ class Found:
 # ---------------------------------------------------------------------------
 
 
-def hub_post_folder(ref: str, hub_path: Path) -> Path:
-    """The folder of a merged Hub news post, from its galaxyproject.org address, its folder name, or its path
-    inside the checkout. Raises ImportProblem naming what to try instead."""
+def hub_post_name(ref: str) -> str:
+    """The folder name of a Hub news post, from its galaxyproject.org address, its folder name, or its path inside
+    a checkout. Raises ImportProblem for anything that is not one of those."""
     ref = (ref or "").strip().rstrip("/")
     if not ref:
         raise ImportProblem("Paste a Galaxy Hub news address or a post folder name.")
-    news = hub_path / "content" / "news"
-    if not news.is_dir():
-        raise ImportProblem(
-            f"No Galaxy Hub checkout at {hub_path}. Set GALAXY_HUB_PATH to a clone of galaxyproject/galaxy-hub."
-        )
     if re.match(r"^https?://", ref):
         match = _HUB_NEWS_PATH.search(urllib.parse.urlsplit(ref).path)
         if not match:
@@ -101,6 +98,19 @@ def hub_post_folder(ref: str, hub_path: Path) -> Path:
         name = match.group(1)
     else:
         name = re.split(r"[\\/]", ref.removesuffix("/index.md"))[-1]
+    if not _HUB_POST_NAME.match(name):
+        raise ImportProblem(f"{name} is not a Galaxy Hub news post folder name.")
+    return name
+
+
+def hub_post_folder(ref: str, hub_path: Path) -> Path:
+    """The folder of a merged Hub news post in the local checkout. Raises ImportProblem naming what to try instead."""
+    name = hub_post_name(ref)
+    news = hub_path / "content" / "news"
+    if not news.is_dir():
+        raise ImportProblem(
+            f"No Galaxy Hub checkout at {hub_path}. Set GALAXY_HUB_PATH to a clone of galaxyproject/galaxy-hub."
+        )
     folders = sorted(p for p in news.glob("*/*") if p.is_dir())
     for folder in folders:
         if folder.name == name:
@@ -110,9 +120,18 @@ def hub_post_folder(ref: str, hub_path: Path) -> Path:
     raise ImportProblem(f"No news post {name} in {news}.{hint}")
 
 
-def hub_post_images(ref: str, hub_path: Path) -> Origin:
-    """The images of a merged Hub news post, with the alt text the post gives them."""
-    folder = hub_post_folder(ref, hub_path)
+def hub_post_images(ref: str, hub_path: Path, transport: httpx.BaseTransport | None = None) -> Origin:
+    """The images of a merged Hub news post, with the alt text the post gives them. Read from the local checkout
+    when it has the post; otherwise (no checkout on this server, or one that has not pulled the post yet) from the
+    post as galaxyproject.org publishes it."""
+    try:
+        folder = hub_post_folder(ref, hub_path)
+    except ImportProblem as local:
+        name = hub_post_name(ref)  # a reference that names no post at all is not worth a download
+        try:
+            return hub_post_web_images(name, transport)
+        except ImportProblem as web:
+            raise ImportProblem(f"{web} ({local})") from web
     alts = hub_post_alt_text(folder)
     candidates = []
     for path in _post_files(folder):
@@ -143,6 +162,29 @@ def hub_post_images(ref: str, hub_path: Path) -> Origin:
         external=False,
         candidates=candidates[:MAX_CANDIDATES],
         base=folder,
+    )
+
+
+def hub_post_web_images(name: str, transport: httpx.BaseTransport | None = None) -> Origin:
+    """The images of a Hub news post as galaxyproject.org publishes it. Only the post's own images, which the Hub
+    serves from /images/news/<folder>/: the site's logos and the supporters' banners on the same page are not part of
+    the post. The address is built from the folder name, so this only ever reads galaxyproject.org."""
+    url = f"{HUB_NEWS_BASE}/{name}/"
+    try:
+        got = fetch(url, transport, max_bytes=MAX_IMPORT_BYTES)
+    except SourceError as exc:
+        raise ImportProblem(f"Could not read the news post {name} from galaxyproject.org: {exc}") from exc
+    page = got.data.decode("utf-8", errors="replace")
+    own = f"{HUB_IMAGE_BASE}/{name}/"
+    candidates = [c for c in page_image_candidates(page, got.url) if c.key.startswith(own)]
+    if not candidates:
+        raise ImportProblem(f"{name} has no PNG, JPEG or GIF images on galaxyproject.org.")
+    return Origin(
+        kind="page",
+        ref=name,
+        label=f"Galaxy Hub news post {name}",
+        external=False,  # the project's own site: the same trust as the checkout
+        candidates=candidates[:MAX_CANDIDATES],
     )
 
 

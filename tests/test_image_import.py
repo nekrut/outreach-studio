@@ -14,6 +14,7 @@ from outreach_studio.campaign import (
     Campaign,
     find_campaign_images,
     image_listing,
+    import_hub_images_from_text,
     import_images,
     new_campaign,
     set_channel_image,
@@ -112,11 +113,104 @@ def test_a_hub_post_that_is_not_there_says_what_to_try(tmp_path) -> None:
         hub_post_images("2026-10-21-ibsb-2026", hub)
     with pytest.raises(ImportProblem, match="not a Galaxy Hub news address"):
         hub_post_images("https://galaxyproject.org/blog/something/", hub)
-    with pytest.raises(ImportProblem, match="No Galaxy Hub checkout"):
-        hub_post_images("2026-10-21-ibsb2026", tmp_path / "nowhere")
+    # No checkout here, and galaxyproject.org (offline in this test) has no such post either: both reasons are given
+    offline = httpx.MockTransport(lambda r: httpx.Response(404))
+    with pytest.raises(ImportProblem, match="(?s)HTTP 404.*No Galaxy Hub checkout"):
+        hub_post_images("2026-10-21-ibsb2026", tmp_path / "nowhere", offline)
     empty = make_hub(tmp_path / "b", "2026-11-01-text-only", "# No images", {"d.svg": b"<svg/>"})
     with pytest.raises(ImportProblem, match="no PNG, JPEG or GIF images.*SVG"):
         hub_post_images("2026-11-01-text-only", empty)
+
+
+HUB_PAGE = """<html><body>
+  <img src="/images/galaxy_logo_hub_white.svg" alt="Galaxy Community Hub">
+  <img src="/images/news/2026-10-14-tabicl/images/confusion.png" alt="Confusion matrix for the five classes">
+  <img src="/images/news/2026-10-14-tabicl/shap.jpg" alt="SHAP beeswarm plot">
+  <img src="/images/news/2026-09-01-older-post/elsewhere.png" alt="Another post's figure">
+  <img src="https://raw.githubusercontent.com/bgruening/presentations/x/logo_freiburg.jpg" alt="UFR">
+  <img src="https://training.galaxyproject.org/training-material/shared/images/deNBI.png" alt="de.NBI">
+</body></html>"""
+
+
+@pytest.fixture()
+def hub_site(monkeypatch) -> tuple[httpx.MockTransport, list[str]]:
+    """galaxyproject.org publishing one news post, and the addresses asked for."""
+    monkeypatch.setattr(sources, "_addresses", lambda host, port: ["93.184.216.40"])
+    base = "https://galaxyproject.org"
+    pages = {
+        f"{base}/news/2026-10-14-tabicl/": httpx.Response(200, html=HUB_PAGE),
+        f"{base}/images/news/2026-10-14-tabicl/images/confusion.png": httpx.Response(
+            200, content=png_bytes(600, 400), headers={"content-type": "image/png"}
+        ),
+        f"{base}/images/news/2026-10-14-tabicl/shap.jpg": httpx.Response(
+            200, content=JPEG, headers={"content-type": "image/jpeg"}
+        ),
+    }
+    asked: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return pages.get(str(request.url), httpx.Response(404))
+
+    return httpx.MockTransport(answer), asked
+
+
+def test_without_a_checkout_a_hub_post_comes_from_galaxyproject_org(tmp_path, hub_site) -> None:
+    """A server with no galaxy-hub clone still gets the post's images, with the alt text the post gives them. Only
+    the post's own: not the site's logo, another post's figure, or the supporters' banners on the same page."""
+    transport, asked = hub_site
+    origin = hub_post_images("https://galaxyproject.org/news/2026-10-14-tabicl/", tmp_path / "nowhere", transport)
+    assert [(c.name, c.alt) for c in origin.candidates] == [
+        ("confusion.png", "Confusion matrix for the five classes"),
+        ("shap.jpg", "SHAP beeswarm plot"),
+    ]
+    assert origin.external is False  # the project's own site: pre-ticked, no republish box
+    assert origin.label == "Galaxy Hub news post 2026-10-14-tabicl"
+    found = image_import.collect(origin, [c.key for c in origin.candidates], transport)
+    assert [(f.name, f.data[:3]) for f in found] == [("confusion.png", b"\x89PN"), ("shap.jpg", JPEG[:3])]
+    assert all(url.startswith("https://galaxyproject.org/") for url in asked)
+
+
+def test_a_checkout_that_has_not_pulled_the_post_falls_back_too(tmp_path, hub_site) -> None:
+    transport, _ = hub_site
+    stale = make_hub(tmp_path, "2026-10-21-ibsb2026", INDEX, {"jena.jpg": JPEG})
+    origin = hub_post_images("2026-10-14-tabicl", stale, transport)
+    assert [c.name for c in origin.candidates] == ["confusion.png", "shap.jpg"]
+
+
+def test_the_checkout_still_wins_when_it_has_the_post(tmp_path, hub_site) -> None:
+    transport, asked = hub_site
+    hub = make_hub(tmp_path, "2026-10-14-tabicl", "![A local figure](./local.jpg)", {"local.jpg": JPEG})
+    origin = hub_post_images("2026-10-14-tabicl", hub, transport)
+    assert origin.kind == "hub" and [c.name for c in origin.candidates] == ["local.jpg"]
+    assert asked == []
+
+
+def test_the_fallback_only_ever_reads_galaxyproject_org(tmp_path, hub_site) -> None:
+    """The address is rebuilt from the post's folder name, so a look-alike link cannot send the server elsewhere."""
+    transport, asked = hub_site
+    origin = hub_post_images("https://evil.example.org/news/2026-10-14-tabicl/", tmp_path / "nowhere", transport)
+    assert [c.name for c in origin.candidates] == ["confusion.png", "shap.jpg"]
+    assert asked == ["https://galaxyproject.org/news/2026-10-14-tabicl/"]
+    for bad in ("2026-10-14-tabicl?x=1", "..", "%2e%2e"):
+        with pytest.raises(ImportProblem, match="not a Galaxy Hub news post folder name"):
+            hub_post_images(bad, tmp_path / "nowhere", transport)
+
+
+def test_the_import_box_works_without_a_checkout(tmp_path, hub_site) -> None:
+    """The New-campaign box: a production server with no galaxy-hub clone still brings the post's images in."""
+    transport, _ = hub_site
+    c = Campaign(slug="2026-12-15-tabicl", prompt="", created_at="")
+    added, problems = import_hub_images_from_text(
+        c,
+        ["take a look at https://galaxyproject.org/news/2026-10-14-tabicl/ and pull images from it"],
+        "scottcain",
+        tmp_path / "campaigns",
+        hub_path=tmp_path / "nowhere",
+        transport=transport,
+    )
+    assert (added, problems) == (["confusion.png", "shap.jpg"], [])
+    assert c.image("confusion.png").alt_text == "Confusion matrix for the five classes"
 
 
 # ---------------------------------------------------------------------------
