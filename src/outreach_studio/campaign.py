@@ -872,7 +872,7 @@ def find_campaign_images(
             raise ImportProblem("That document is no longer attached to this campaign.")
         return document_images(sources_dir(campaign.slug, campaigns_dir) / src.file, src.label, ref=f"source:{key}")
     if _HUB_REF.search(ref):
-        return hub_post_images(ref, hub_path or _galaxy_hub.DEFAULT_HUB_LOCAL_PATH)
+        return hub_post_images(ref, hub_path or _galaxy_hub.DEFAULT_HUB_LOCAL_PATH, transport)  # type: ignore[arg-type]
     if re.match(r"^https?://", ref):
         return web_images(ref, transport)  # type: ignore[arg-type]
     raise ImportProblem(
@@ -914,6 +914,7 @@ def import_hub_images_from_text(
     user: str | None,
     campaigns_dir: Path = CAMPAIGNS_DIR,
     hub_path: Path | None = None,
+    transport: object | None = None,
 ) -> tuple[list[str], list[str]]:
     """Every image of the Hub news posts named in `texts`, into the campaign's Files, on no channel. Only a Hub
     post is ever taken this way: those are the project's own, which is why this needs no republish confirmation.
@@ -926,7 +927,7 @@ def import_hub_images_from_text(
     seen_folders: set[Path] = set()
     for ref in refs:
         try:
-            origin = hub_post_images(ref, hub_path or _galaxy_hub.DEFAULT_HUB_LOCAL_PATH)
+            origin = hub_post_images(ref, hub_path or _galaxy_hub.DEFAULT_HUB_LOCAL_PATH, transport)  # type: ignore[arg-type]
         except ImportProblem as exc:
             problems.append(str(exc))
             continue
@@ -934,7 +935,9 @@ def import_hub_images_from_text(
             if origin.base in seen_folders:
                 continue
             seen_folders.add(origin.base)
-        names, refused = import_images(campaign, origin, [c.key for c in origin.candidates], user, campaigns_dir)
+        names, refused = import_images(
+            campaign, origin, [c.key for c in origin.candidates], user, campaigns_dir, transport
+        )
         added += names
         problems += refused
     return added, problems
