@@ -43,12 +43,12 @@ from outreach_studio.campaign import (
     approval_problems,
     attach_video_thumbnail_to_socials,
     clear_stale_busy,
+    collect_hub_images_from_text,
     draft_alt_texts,
     fill_campaign,
     find_campaign_images,
     hub_authorship,
     image_upload_problems,
-    import_hub_images_from_text,
     images_dir,
     item_length,
     list_campaigns,
@@ -2799,6 +2799,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         thumb_tuple = images[0] if (has_video and len(images) == 1) else None
         rem_images = images[1:] if thumb_tuple else images
 
+        # Fetch any named Hub post's images before taking the lock (fallback may read galaxyproject.org)
+        hub_batches, hub_problems = (
+            collect_hub_images_from_text([prompt, url]) if form.get("import_hub_images") else ([], [])
+        )
+
         # The AI picks images by what they show, so their alt text comes first
         first = "Drafting alt text…" if images else "Generating drafts…"
         with app.lock:
@@ -2820,9 +2825,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             if form.get("import_hub_images"):
                 # Before the drafts are written, so the AI is told what the images show and can place them
-                imported, problems = import_hub_images_from_text(
-                    campaign, [prompt, url], viewer.user, app.campaigns_dir
-                )
+                imported: list[str] = []
+                problems = list(hub_problems)
+                for origin, found in hub_batches:
+                    names, refused = store_imported_images(campaign, origin, found, viewer.user, app.campaigns_dir)
+                    imported += names
+                    problems += refused
                 if imported:
                     campaign.chat.append(ChatMessage(
                         user="system",

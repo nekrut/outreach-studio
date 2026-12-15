@@ -107,19 +107,20 @@ def test_a_hub_post_that_keeps_its_images_in_a_subfolder(tmp_path) -> None:
     assert collect(origin, ["images/confusion.png"])[0].data == png_bytes(875, 875)
 
 
-def test_a_hub_post_that_is_not_there_says_what_to_try(tmp_path) -> None:
+def test_a_hub_post_that_is_not_there_says_what_to_try(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(sources, "_addresses", lambda host, port: ["93.184.216.40"])
+    offline = httpx.MockTransport(lambda r: httpx.Response(404))
     hub = make_hub(tmp_path, "2026-10-21-ibsb2026", INDEX, {"jena.jpg": JPEG})
     with pytest.raises(ImportProblem, match="Did you mean 2026-10-21-ibsb2026"):
-        hub_post_images("2026-10-21-ibsb-2026", hub)
+        hub_post_images("2026-10-21-ibsb-2026", hub, offline)
     with pytest.raises(ImportProblem, match="not a Galaxy Hub news address"):
-        hub_post_images("https://galaxyproject.org/blog/something/", hub)
+        hub_post_images("https://galaxyproject.org/blog/something/", hub, offline)
     # No checkout here, and galaxyproject.org (offline in this test) has no such post either: both reasons are given
-    offline = httpx.MockTransport(lambda r: httpx.Response(404))
     with pytest.raises(ImportProblem, match="(?s)HTTP 404.*No Galaxy Hub checkout"):
         hub_post_images("2026-10-21-ibsb2026", tmp_path / "nowhere", offline)
     empty = make_hub(tmp_path / "b", "2026-11-01-text-only", "# No images", {"d.svg": b"<svg/>"})
     with pytest.raises(ImportProblem, match="no PNG, JPEG or GIF images.*SVG"):
-        hub_post_images("2026-11-01-text-only", empty)
+        hub_post_images("2026-11-01-text-only", empty, offline)
 
 
 HUB_PAGE = """<html><body>

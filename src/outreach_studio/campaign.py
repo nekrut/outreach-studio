@@ -908,21 +908,17 @@ def hub_news_refs(texts: list[str]) -> list[str]:
     return found[:MAX_HUB_IMPORT_POSTS]
 
 
-def import_hub_images_from_text(
-    campaign: Campaign,
+def collect_hub_images_from_text(
     texts: list[str],
-    user: str | None,
-    campaigns_dir: Path = CAMPAIGNS_DIR,
     hub_path: Path | None = None,
     transport: object | None = None,
-) -> tuple[list[str], list[str]]:
-    """Every image of the Hub news posts named in `texts`, into the campaign's Files, on no channel. Only a Hub
-    post is ever taken this way: those are the project's own, which is why this needs no republish confirmation.
-    Returns (names added, what to tell the team)."""
+) -> tuple[list[tuple[Origin, list[Found]]], list[str]]:
+    """Find and collect every image of the Hub news posts named in `texts`, without touching a campaign (safe to
+    run outside a lock even when falling back to galaxyproject.org). Returns ([(origin, found)], problems)."""
     refs = hub_news_refs(texts)
     if not refs:
         return [], ["No Galaxy Hub news post named in the prompt or the link, so no images were imported."]
-    added: list[str] = []
+    batches: list[tuple[Origin, list[Found]]] = []
     problems: list[str] = []
     seen_folders: set[Path] = set()
     for ref in refs:
@@ -935,9 +931,30 @@ def import_hub_images_from_text(
             if origin.base in seen_folders:
                 continue
             seen_folders.add(origin.base)
-        names, refused = import_images(
-            campaign, origin, [c.key for c in origin.candidates], user, campaigns_dir, transport
-        )
+        try:
+            found = collect(origin, [c.key for c in origin.candidates], transport)  # type: ignore[arg-type]
+        except (ImportProblem, OSError) as exc:
+            problems.append(str(exc))
+            continue
+        batches.append((origin, found))
+    return batches, problems
+
+
+def import_hub_images_from_text(
+    campaign: Campaign,
+    texts: list[str],
+    user: str | None,
+    campaigns_dir: Path = CAMPAIGNS_DIR,
+    hub_path: Path | None = None,
+    transport: object | None = None,
+) -> tuple[list[str], list[str]]:
+    """Every image of the Hub news posts named in `texts`, into the campaign's Files, on no channel. Only a Hub
+    post is ever taken this way: those are the project's own, which is why this needs no republish confirmation.
+    Returns (names added, what to tell the team)."""
+    batches, problems = collect_hub_images_from_text(texts, hub_path, transport)
+    added: list[str] = []
+    for origin, found in batches:
+        names, refused = store_imported_images(campaign, origin, found, user, campaigns_dir)
         added += names
         problems += refused
     return added, problems

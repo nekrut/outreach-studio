@@ -1801,7 +1801,10 @@ def test_importing_from_outside_galaxy_needs_a_second_yes(studio, tmp_path, monk
 
 
 def test_a_reference_that_goes_nowhere_says_so_and_changes_nothing(studio, tmp_path, monkeypatch) -> None:
+    from outreach_studio.sources import SourceError
+
     _hub_with_post(tmp_path, monkeypatch)
+    monkeypatch.setattr(image_import_mod, "fetch", lambda *a, **kw: (_ for _ in ()).throw(SourceError("HTTP 404")))
     c = studio.login()
     camp = studio.make("linkedin_1")
     # A near miss and a reference that is neither an address nor a folder: both come back as a note on the page
@@ -1815,15 +1818,32 @@ def test_a_reference_that_goes_nowhere_says_so_and_changes_nothing(studio, tmp_p
 
 def test_the_hub_import_box_brings_a_posts_images_in_before_drafting(studio, tmp_path, monkeypatch) -> None:
     """The prompt names a merged post and the box is ticked: its images are in Files, with their alt text,
-    before the AI writes a word, so the drafts can place them."""
+    before the AI writes a word, so the drafts can place them. Collection runs outside app.lock."""
+    import threading
+
     _hub_with_post(tmp_path, monkeypatch)
     seen = {}
+    can_acquire: list[bool] = []
     real_generate = campaign_mod.generate_posts
+    real_collect_hub = web.collect_hub_images_from_text
+
+    def spy_collect_hub(*args, **kw):
+        def probe() -> None:
+            got = studio.app.lock.acquire(blocking=False)
+            can_acquire.append(got)
+            if got:
+                studio.app.lock.release()
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join()
+        return real_collect_hub(*args, **kw)
 
     def spy(*args, images=None, **kw):
         seen["images"] = [(i.name, i.alt) for i in images or []]
         return real_generate(*args, images=images, **kw)
 
+    monkeypatch.setattr(web, "collect_hub_images_from_text", spy_collect_hub)
     monkeypatch.setattr(campaign_mod, "generate_posts", spy)
     c = studio.login()
     index = c.get("/").text
@@ -1839,6 +1859,7 @@ def test_the_hub_import_box_brings_a_posts_images_in_before_drafting(studio, tmp
     }
     r = c.post("/new", data=data, files=[("file:files", ("", b"", "application/octet-stream"))])
     assert r.status_code == 303, r.text[:400]
+    assert can_acquire == [True]
     slug = r.headers["location"].rsplit("/", 1)[1]
     saved = studio.wait_idle(slug)
 

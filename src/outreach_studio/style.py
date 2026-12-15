@@ -33,7 +33,7 @@ _linter_cache: dict[Path, tuple[float, ModuleType]] = {}
 
 
 def style_repo() -> Path:
-    return Path(os.getenv("OUTREACH_STYLE_PATH") or DEFAULT_STYLE_PATH)
+    return Path(os.getenv("OUTREACH_STYLE_PATH") or DEFAULT_STYLE_PATH).expanduser()
 
 
 def style_guide() -> str:

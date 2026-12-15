@@ -461,6 +461,11 @@ def test_prompt_names_the_writing_skills(writing_repo, cfg) -> None:
     assert "writing skills from his git/writing repository" in prompt
 
 
+def test_style_repo_expands_tilde(monkeypatch) -> None:
+    monkeypatch.setenv("OUTREACH_STYLE_PATH", "~/git/writing")
+    assert style.style_repo() == Path.home() / "git" / "writing"
+
+
 def test_agy_warns_when_the_pipeline_stops_before_the_style_editor(writing_repo, agy_env, monkeypatch) -> None:
     import subprocess
 
