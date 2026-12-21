@@ -2103,7 +2103,7 @@ def _render_card(
   {link}{failure}{style_notes}
   <div class="cols">
     <div class="preview">{_render_preview(campaign, item)}</div>
-    <div>{unsaved}
+    <div>{unsaved}{"" if unsaved else _empty_draft_note(app, campaign, item)}
       <textarea name="content:{aid}" rows="{rows}" data-max="{item.max_length}" data-kind="{kind}" data-counter="cnt-{aid}"{ro}>
 {html.escape(text)}</textarea>
       <input type="hidden" name="orig:{aid}" value="{_content_hash(item.content)}">
@@ -2111,6 +2111,29 @@ def _render_card(
     </div>
   </div>
 </section>"""
+
+
+def _empty_draft_note(app: DashboardApp, campaign: Campaign, item: CampaignItem) -> str:
+    """What an empty channel card says instead of looking like a finished draft with no text: the AI is still
+    writing it, or drafting failed and why. Never inside the textarea: the text box keeps exactly the saved draft,
+    so none of this can be saved or published as a post (an empty draft is refused at approval)."""
+    if item.published or item.content.strip():
+        return ""
+    if campaign.busy:
+        return (
+            f'<div class="note draft-status" role="status">{_job_status(campaign.busy, app.job_elapsed(campaign))} '
+            "The AI is writing this draft; the text appears here when it is done.</div>"
+        )
+    last = campaign.chat[-1] if campaign.chat else None
+    why = (
+        f" The last job failed: {html.escape(last.text.removeprefix('Error:').strip())}"
+        if last is not None and last.role == "system" and last.text.startswith("Error:")
+        else ""
+    )
+    return (
+        f'<div class="warnbox draft-status" role="status"><b>No draft text.</b>{why} Ask the AI in the chat to '
+        "write it, or type it here.</div>"
+    )
 
 
 def _job_status(label: str, elapsed: float | None) -> str:
