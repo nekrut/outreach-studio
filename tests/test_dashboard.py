@@ -1102,6 +1102,44 @@ def test_image_route_requires_auth_and_rejects_traversal(studio, tmp_path) -> No
     assert raw_get(studio, f"/c/{camp.slug}/image/../../{camp.slug}.json") == 303  # anonymous
 
 
+def test_an_empty_card_says_why_but_its_text_box_stays_empty(studio, monkeypatch) -> None:
+    """A card with no text says the AI is still writing it, or that drafting failed and why, so it never looks like
+    a finished empty draft. That note sits outside the text box: the form never carries it, so it can never be
+    saved or published as a post, and the empty draft still cannot be approved."""
+    def boom(campaign, accounts, mock_llm=False, campaigns_dir=None):
+        raise LLMError("gemini API request failed: HTTP 503 — high demand")
+
+    monkeypatch.setattr(web, "fill_campaign", boom)
+    c = studio.login()
+    csrf = csrf_of(c.get("/").text)
+    r = c.post("/new", data={"csrf": csrf, "prompt": "Doomed", "accounts": ["twitter_2", "linkedin_1"], "authors": ""})
+    slug = r.headers["location"].rsplit("/", 1)[1]
+    studio.wait_idle(slug)
+
+    page = studio.page(c, slug)
+    card = page.split('id="twitter_2"', 1)[1].split("</section>", 1)[0]
+    assert "No draft text." in card and "The last job failed: gemini API request failed: HTTP 503" in card
+    fields = dict(grab(page).fields)
+    assert fields["content:twitter_2"].strip() == "" and fields["content:linkedin_1"].strip() == ""
+
+    # Saving the page and trying to approve it leaves the drafts empty, refuses, and posts nothing
+    assert studio.submit(c, slug, "save", page).status_code == 303
+    assert all(not i.content for i in studio.load(slug).items.values())
+    refused = studio.submit(c, slug, "approve")
+    assert "draft is empty" in refused.text
+    assert studio.published == [] and all(not i.content for i in studio.load(slug).items.values())
+
+    # While a job runs, the card says the AI is writing it, still outside the (empty) text box
+    camp = studio.load(slug)
+    camp.busy = "Gemini: critiquing the draft (2/4)"
+    camp.save(studio.cdir)
+    page = studio.page(c, slug)
+    card = page.split('id="twitter_2"', 1)[1].split("</section>", 1)[0]
+    assert "The AI is writing this draft" in card and "critiquing the draft (2/4)" in card
+    assert "No draft text." not in card
+    assert dict(grab(page).fields).get("content:twitter_2", "").strip() == ""
+
+
 def test_job_failure_reports_error_and_regenerate(studio, monkeypatch) -> None:
     def boom(campaign, accounts, mock_llm=False, campaigns_dir=None):
         raise LLMError("claude CLI failed (exit 1): quota")
